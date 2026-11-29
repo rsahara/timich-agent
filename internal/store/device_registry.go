@@ -54,6 +54,7 @@ type DeviceRecord struct {
 	PreviousRefreshTokenHash       string    `json:"previousRefreshTokenHash,omitempty"`
 	PreviousRefreshTokenSalt       string    `json:"previousRefreshTokenSalt,omitempty"`
 	PreviousRefreshTokenValidUntil time.Time `json:"previousRefreshTokenValidUntil,omitempty"`
+	LastRefreshRequestHash         string    `json:"lastRefreshRequestHash,omitempty"`
 }
 
 // DeviceRegistry holds the persisted local pairing/device state.
@@ -85,6 +86,7 @@ type deviceRecordJSON struct {
 	PreviousRefreshTokenHash       string    `json:"previousRefreshTokenHash,omitempty"`
 	PreviousRefreshTokenSalt       string    `json:"previousRefreshTokenSalt,omitempty"`
 	PreviousRefreshTokenValidUntil time.Time `json:"previousRefreshTokenValidUntil,omitempty"`
+	LastRefreshRequestHash         string    `json:"lastRefreshRequestHash,omitempty"`
 }
 
 // LoadOrCreateDeviceRegistry loads or creates the local paired-device registry.
@@ -233,6 +235,7 @@ func (s *DeviceRegistryStore) RedeemPairingSession(
 func (s *DeviceRegistryStore) RotateRefreshToken(
 	refreshToken string,
 	replacementRefreshToken string,
+	requestKey string,
 	now time.Time,
 	refreshTokenExpiresAt time.Time,
 ) (DeviceRecord, error) {
@@ -249,18 +252,22 @@ func (s *DeviceRegistryStore) RotateRefreshToken(
 		return DeviceRecord{}, ErrRefreshTokenNotFound
 	}
 
+	// Bind the last request to both secrets. Its receipt is replaced atomically
+	// with the current token, so even an exact retry cannot skip a generation.
+	var requestHash string
+	if requestKey != "" {
+		requestHash = hashRefreshToken(normalizedToken, requestKey)
+	}
 	for index, device := range s.registry.Devices {
 		switch {
 		case device.matchesRefreshToken(normalizedToken):
-			if now.After(device.RefreshTokenExpiresAt) {
+			if !now.Before(device.RefreshTokenExpiresAt) {
 				return DeviceRecord{}, ErrRefreshTokenExpired
 			}
+			device.LastRefreshRequestHash = requestHash
 			device.PreviousRefreshTokenHash = device.CurrentRefreshTokenHash
 			device.PreviousRefreshTokenSalt = device.RefreshTokenSalt
-			// Keep exactly one predecessor recoverable only long enough for an
-			// immediate retry of a lost rotation response. A long-lived predecessor
-			// would let a leaked, already-used bearer recover the current token and
-			// advance the sliding family indefinitely.
+			// A previous bearer on its own may recover only an immediately lost response.
 			previousValidUntil := now.UTC().Add(previousRefreshTokenReplayGrace)
 			if refreshTokenExpiresAt.Before(previousValidUntil) {
 				previousValidUntil = refreshTokenExpiresAt.UTC()
@@ -278,9 +285,12 @@ func (s *DeviceRegistryStore) RotateRefreshToken(
 			}
 			s.registry = updated
 			return device, nil
-		case device.matchesPreviousRefreshToken(normalizedToken, now):
+		case device.matchesPreviousRefreshToken(normalizedToken, now) || device.matchesLastRefreshRequest(requestHash):
 			if !device.matchesRefreshToken(normalizedReplacement) {
 				return DeviceRecord{}, ErrRefreshTokenNotFound
+			}
+			if !now.Before(device.RefreshTokenExpiresAt) {
+				return DeviceRecord{}, ErrRefreshTokenExpired
 			}
 			device.CurrentRefreshToken = normalizedReplacement
 			return device, nil
@@ -581,6 +591,7 @@ func (d *DeviceRecord) UnmarshalJSON(data []byte) error {
 		PreviousRefreshTokenHash:       strings.TrimSpace(payload.PreviousRefreshTokenHash),
 		PreviousRefreshTokenSalt:       strings.TrimSpace(payload.PreviousRefreshTokenSalt),
 		PreviousRefreshTokenValidUntil: payload.PreviousRefreshTokenValidUntil,
+		LastRefreshRequestHash:         payload.LastRefreshRequestHash,
 	}
 
 	switch {
@@ -628,6 +639,10 @@ func (d DeviceRecord) matchesPreviousRefreshToken(token string, now time.Time) b
 	}
 	expectedHash := hashRefreshToken(normalizedToken, d.PreviousRefreshTokenSalt)
 	return subtle.ConstantTimeCompare([]byte(expectedHash), []byte(d.PreviousRefreshTokenHash)) == 1
+}
+
+func (d DeviceRecord) matchesLastRefreshRequest(hash string) bool {
+	return hash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(d.LastRefreshRequestHash)) == 1
 }
 
 func hashRefreshToken(token string, salt string) string {

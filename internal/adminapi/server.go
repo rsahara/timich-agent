@@ -548,30 +548,16 @@ func (s *server) localDatasourcePhase0DiagnosticsCSV(w http.ResponseWriter, r *h
 		writeMethodNotAllowed(w, "Use GET to export local datasource Phase 0 diagnostics.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
 	sourceKey := strings.TrimSpace(r.URL.Query().Get("sourceKey"))
-	rows, err := s.runtime.LocalPhase0DiagnosticRows(ctx, sourceKey)
-	if err != nil {
-		writeLocalDatasourceScanError(w, err)
-		return
-	}
 	filename := "timich-local-phase0-diagnostics.csv"
 	if sourceKey != "" {
 		filename = "timich-local-phase0-" + sourceKey + ".csv"
 	}
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-	writer := csv.NewWriter(w)
-	if err := writer.Write(catalog.LocalPhase0DiagnosticCSVHeader()); err != nil {
-		return
-	}
-	for _, row := range rows {
-		if err := writer.Write(row.CSVRecord()); err != nil {
-			return
-		}
-	}
-	writer.Flush()
+	writeLocalDiagnosticsCSV(w, filename, catalog.LocalPhase0DiagnosticCSVHeader(), func(visit func([]string) error) error {
+		return s.runtime.VisitLocalPhase0DiagnosticRows(r.Context(), sourceKey, func(row catalog.LocalPhase0DiagnosticRow) error {
+			return visit(row.CSVRecord())
+		})
+	})
 }
 
 func (s *server) localDatasourceFailureDiagnosticsCSV(w http.ResponseWriter, r *http.Request) {
@@ -579,28 +565,47 @@ func (s *server) localDatasourceFailureDiagnosticsCSV(w http.ResponseWriter, r *
 		writeMethodNotAllowed(w, "Use GET to export local datasource failure diagnostics.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
 	sourceKey := strings.TrimSpace(r.URL.Query().Get("sourceKey"))
-	rows, err := s.runtime.LocalFailureDiagnosticRows(ctx, sourceKey)
-	if err != nil {
-		writeLocalDatasourceScanError(w, err)
-		return
-	}
 	filename := "timich-local-failure-diagnostics.csv"
 	if sourceKey != "" {
 		filename = "timich-local-failures-" + sourceKey + ".csv"
 	}
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	writeLocalDiagnosticsCSV(w, filename, catalog.LocalFailureDiagnosticCSVHeader(), func(visit func([]string) error) error {
+		return s.runtime.VisitLocalFailureDiagnosticRows(r.Context(), sourceKey, func(row catalog.LocalFailureDiagnosticRow) error {
+			return visit(row.CSVRecord())
+		})
+	})
+}
+
+func writeLocalDiagnosticsCSV(w http.ResponseWriter, filename string, header []string, export func(func([]string) error) error) {
 	writer := csv.NewWriter(w)
-	if err := writer.Write(catalog.LocalFailureDiagnosticCSVHeader()); err != nil {
-		return
+	started := false
+	writeHeader := func() error {
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		started = true
+		return writer.Write(header)
 	}
-	for _, row := range rows {
-		if err := writer.Write(row.CSVRecord()); err != nil {
+	err := export(func(row []string) error {
+		if !started {
+			if err := writeHeader(); err != nil {
+				return err
+			}
+		}
+		return writer.Write(row)
+	})
+	if err != nil {
+		if !started {
+			writeLocalDatasourceScanError(w, err)
 			return
 		}
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("timich-agent stream local diagnostics failed error=%v", err)
+		}
+		panic(http.ErrAbortHandler)
+	}
+	if !started && writeHeader() != nil {
+		return
 	}
 	writer.Flush()
 }

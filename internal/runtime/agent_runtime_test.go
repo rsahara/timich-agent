@@ -2303,7 +2303,11 @@ func TestAppUploadStateReportsActiveSession(t *testing.T) {
 
 func TestAppendCompleteAndAbortUploadSession(t *testing.T) {
 	t.Parallel()
+	runUploadCompletionAndAbort(t, time.Date(2026, 5, 31, 12, 0, 0, 0, time.UTC), false)
+}
 
+func runUploadCompletionAndAbort(t *testing.T, capturedAt time.Time, requireFallback bool) {
+	t.Helper()
 	runtime := newTestAgentRuntime(t, BuildInfo{}, nil)
 	rootPath := t.TempDir()
 	runtime.mu.Lock()
@@ -2320,7 +2324,6 @@ func TestAppendCompleteAndAbortUploadSession(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateDeviceUploadPolicy() error = %v", err)
 	}
-	capturedAt := time.Date(2026, 5, 31, 12, 0, 0, 0, time.UTC)
 	body := []byte("hello upload")
 	expectedSize := int64(len(body))
 	session, err := runtime.StartUploadSession(bundle.DeviceID, UploadSessionStartInput{
@@ -2354,6 +2357,27 @@ func TestAppendCompleteAndAbortUploadSession(t *testing.T) {
 	}); !errors.Is(err, store.ErrUploadSessionOffsetConflict) {
 		t.Fatalf("AppendUploadChunk(stale) error = %v, want offset conflict", err)
 	}
+	tempPath := filepath.Join(rootPath, ".timich-upload-tmp", session.Session.UploadID+".part")
+	before, err := os.Stat(tempPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedMtime := capturedAt
+	if requireFallback {
+		probe, err := os.CreateTemp(rootPath, "date-probe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = stampUploadCaptureTime(probe, capturedAt)
+		probe.Close()
+		if err == nil {
+			t.Skip("test filesystem can represent this date")
+		}
+		if !errors.Is(err, errUploadCaptureTimeUnsupported) {
+			t.Fatal(err)
+		}
+		expectedMtime = before.ModTime()
+	}
 	completed, err := runtime.CompleteUploadSession(bundle.DeviceID, session.Session.UploadID, UploadSessionCompleteInput{
 		SourceAssetVersion: "version-1",
 		Checksums: []UploadSessionChecksumInput{{
@@ -2370,16 +2394,26 @@ func TestAppendCompleteAndAbortUploadSession(t *testing.T) {
 	if completed.State != "completed" || completed.UploadedAsset == nil {
 		t.Fatalf("completed response = %+v, want uploaded asset", completed)
 	}
-	if completed.UploadedAsset.FinalRelativePath != "Upload iPhone/2026-05-31/IMG_0001.HEIC" {
+	expectedPath := "Upload iPhone/" + capturedAt.Format(time.DateOnly) + "/IMG_0001.HEIC"
+	if completed.UploadedAsset.FinalRelativePath != expectedPath {
 		t.Fatalf("FinalRelativePath = %q, want sanitized default path", completed.UploadedAsset.FinalRelativePath)
 	}
-	finalPath := filepath.Join(rootPath, "Upload iPhone", "2026-05-31", "IMG_0001.HEIC")
+	finalPath := filepath.Join(rootPath, filepath.FromSlash(expectedPath))
 	if raw, err := os.ReadFile(finalPath); err != nil || !bytes.Equal(raw, body) {
 		t.Fatalf("final file raw=%q error=%v, want uploaded body", raw, err)
 	}
-	tempPath := filepath.Join(rootPath, ".timich-upload-tmp", session.Session.UploadID+".part")
+	info, err := os.Stat(finalPath)
+	if err != nil {
+		t.Fatalf("stat final file: %v", err)
+	}
+	if !info.ModTime().Equal(expectedMtime) {
+		t.Fatalf("final mtime = %v, want %v", info.ModTime(), expectedMtime)
+	}
 	if _, err := os.Stat(tempPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temp file stat error = %v, want removed temp", err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(tempPath)); err != nil || len(entries) != 0 {
+		t.Fatalf("staging directory has leftover files: %v, %v", entries, err)
 	}
 	alreadyUploaded, err := runtime.StartUploadSession(bundle.DeviceID, UploadSessionStartInput{
 		SourceAssetID:      "asset-1",
@@ -2767,6 +2801,13 @@ func TestStartUploadSessionRecoversCommittingTempWithSuffixedPath(t *testing.T) 
 	}
 	if raw, err := os.ReadFile(filepath.Join(collisionDir, "IMG_0001-2.HEIC")); err != nil || !bytes.Equal(raw, body) {
 		t.Fatalf("recovered final raw=%q error=%v, want uploaded body", raw, err)
+	}
+	info, err := os.Stat(filepath.Join(collisionDir, "IMG_0001-2.HEIC"))
+	if err != nil {
+		t.Fatalf("stat final file: %v", err)
+	}
+	if !info.ModTime().Equal(capturedAt) {
+		t.Fatalf("final mtime = %v, want capture time %v", info.ModTime(), capturedAt)
 	}
 	tempPath := filepath.Join(rootPath, ".timich-upload-tmp", session.Session.UploadID+".part")
 	if _, err := os.Stat(tempPath); !errors.Is(err, os.ErrNotExist) {

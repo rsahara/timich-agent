@@ -24,12 +24,68 @@ const (
 	semanticIndexBuilderPrefetchSize        = 128
 	semanticIndexBuilderTransactionSize     = 128
 	semanticIndexBuilderFormatVersion       = "4"
+
+	semanticIndexBuilderNodeSQL      = `SELECT ordinal, asset_id, max_level FROM build_nodes WHERE ordinal = ?`
+	semanticIndexBuilderVectorRefSQL = `SELECT payload_batch_id, vector_offset, vector_length FROM build_nodes WHERE ordinal = ?`
+	semanticIndexBuilderEdgesSQL     = `SELECT neighbor_ordinal, level, rank, similarity
+		FROM build_edges WHERE source_ordinal = ? AND level = ? ORDER BY rank, neighbor_ordinal`
+	semanticIndexBuilderDeleteEdgesSQL = `DELETE FROM build_edges WHERE source_ordinal = ? AND level = ?`
+	semanticIndexBuilderInsertEdgeSQL  = `INSERT INTO build_edges(source_ordinal, level, neighbor_ordinal, rank, similarity)
+			VALUES (?, ?, ?, ?, ?)`
+	semanticIndexBuilderMetaSQL    = `SELECT value FROM build_meta WHERE key = ?`
+	semanticIndexBuilderSetMetaSQL = `INSERT INTO build_meta(key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`
 )
 
 type semanticIndexBuilderQueryer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// Keep the hot statements within one existing checkpoint transaction. sql.Tx
+// closes its prepared statements on commit or rollback, including cancellation.
+// Variable-size vector prefetch queries continue to use the transaction directly.
+type semanticIndexBuilderQueries struct {
+	tx         *sql.Tx
+	statements map[string]*sql.Stmt
+}
+
+func prepareSemanticIndexBuilderQueries(ctx context.Context, tx *sql.Tx) (*semanticIndexBuilderQueries, error) {
+	queries := &semanticIndexBuilderQueries{tx: tx, statements: make(map[string]*sql.Stmt, 7)}
+	for _, query := range []string{
+		semanticIndexBuilderNodeSQL, semanticIndexBuilderVectorRefSQL,
+		semanticIndexBuilderEdgesSQL, semanticIndexBuilderDeleteEdgesSQL,
+		semanticIndexBuilderInsertEdgeSQL, semanticIndexBuilderMetaSQL, semanticIndexBuilderSetMetaSQL,
+	} {
+		statement, err := tx.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, fmt.Errorf("prepare semantic index builder query: %w", err)
+		}
+		queries.statements[query] = statement
+	}
+	return queries, nil
+}
+
+func (q *semanticIndexBuilderQueries) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if statement := q.statements[query]; statement != nil {
+		return statement.ExecContext(ctx, args...)
+	}
+	return q.tx.ExecContext(ctx, query, args...)
+}
+
+func (q *semanticIndexBuilderQueries) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if statement := q.statements[query]; statement != nil {
+		return statement.QueryContext(ctx, args...)
+	}
+	return q.tx.QueryContext(ctx, query, args...)
+}
+
+func (q *semanticIndexBuilderQueries) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if statement := q.statements[query]; statement != nil {
+		return statement.QueryRowContext(ctx, args...)
+	}
+	return q.tx.QueryRowContext(ctx, query, args...)
 }
 
 type semanticIndexBuilder struct {
@@ -473,12 +529,17 @@ func (b *semanticIndexBuilder) Build(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("begin semantic index builder chunk: %w", err)
 		}
+		queries, err := prepareSemanticIndexBuilderQueries(ctx, tx)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 		for ordinal := next; ordinal < end; ordinal++ {
 			if err := b.check(ctx); err != nil {
 				_ = tx.Rollback()
 				return err
 			}
-			if err := b.insert(ctx, tx, ordinal); err != nil {
+			if err := b.insert(ctx, queries, ordinal); err != nil {
 				_ = tx.Rollback()
 				return err
 			}
@@ -565,8 +626,7 @@ func (b *semanticIndexBuilder) recordInsertion(ctx context.Context, queryer sema
 		"next_ordinal":  strconv.Itoa(nextOrdinal),
 	}
 	for key, value := range values {
-		if _, err := queryer.ExecContext(ctx, `INSERT INTO build_meta(key, value) VALUES (?, ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+		if _, err := queryer.ExecContext(ctx, semanticIndexBuilderSetMetaSQL, key, value); err != nil {
 			return err
 		}
 	}
@@ -668,15 +728,14 @@ func (b *semanticIndexBuilder) searchLayer(ctx context.Context, queryer semantic
 }
 
 func (b *semanticIndexBuilder) replaceEdges(ctx context.Context, queryer semanticIndexBuilderQueryer, source int, level int, selected []semanticIndexBuilderScored) error {
-	if _, err := queryer.ExecContext(ctx, `DELETE FROM build_edges WHERE source_ordinal = ? AND level = ?`, source, level); err != nil {
+	if _, err := queryer.ExecContext(ctx, semanticIndexBuilderDeleteEdgesSQL, source, level); err != nil {
 		return err
 	}
 	for rank, edge := range selected {
 		if edge.Ordinal == source {
 			continue
 		}
-		if _, err := queryer.ExecContext(ctx, `INSERT INTO build_edges(source_ordinal, level, neighbor_ordinal, rank, similarity)
-			VALUES (?, ?, ?, ?, ?)`, source, level, edge.Ordinal, rank, edge.Similarity); err != nil {
+		if _, err := queryer.ExecContext(ctx, semanticIndexBuilderInsertEdgeSQL, source, level, edge.Ordinal, rank, edge.Similarity); err != nil {
 			return err
 		}
 	}
@@ -748,12 +807,17 @@ func (b *semanticIndexBuilder) ensureLevelZeroChain(ctx context.Context, nodeCou
 		if err != nil {
 			return fmt.Errorf("begin semantic index chain chunk: %w", err)
 		}
+		queries, err := prepareSemanticIndexBuilderQueries(ctx, tx)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 		for ordinal := next; ordinal < end; ordinal++ {
 			if err := b.check(ctx); err != nil {
 				_ = tx.Rollback()
 				return err
 			}
-			vector, err := b.vector(ctx, tx, ordinal)
+			vector, err := b.vector(ctx, queries, ordinal)
 			if err != nil {
 				_ = tx.Rollback()
 				return err
@@ -762,19 +826,19 @@ func (b *semanticIndexBuilder) ensureLevelZeroChain(ctx context.Context, nodeCou
 				if neighbor < 0 || neighbor >= nodeCount {
 					continue
 				}
-				neighborVector, err := b.vector(ctx, tx, neighbor)
+				neighborVector, err := b.vector(ctx, queries, neighbor)
 				if err != nil {
 					_ = tx.Rollback()
 					return err
 				}
 				edge := semanticIndexBuilderScored{Ordinal: neighbor, Similarity: semanticDot(vector, neighborVector)}
-				if err := b.addPrunedEdge(ctx, tx, ordinal, 0, edge, true); err != nil {
+				if err := b.addPrunedEdge(ctx, queries, ordinal, 0, edge, true); err != nil {
 					_ = tx.Rollback()
 					return err
 				}
 			}
 		}
-		if err := b.setMetaWith(ctx, tx, "chain_next_ordinal", strconv.Itoa(end)); err != nil {
+		if err := b.setMetaWith(ctx, queries, "chain_next_ordinal", strconv.Itoa(end)); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -972,7 +1036,7 @@ func (b *semanticIndexBuilder) WriteBinary(ctx context.Context, builtAt time.Tim
 
 func (b *semanticIndexBuilder) node(ctx context.Context, queryer semanticIndexBuilderQueryer, ordinal int) (semanticIndexBuilderNode, error) {
 	var node semanticIndexBuilderNode
-	err := queryer.QueryRowContext(ctx, `SELECT ordinal, asset_id, max_level FROM build_nodes WHERE ordinal = ?`, ordinal).Scan(&node.Ordinal, &node.AssetID, &node.MaxLevel)
+	err := queryer.QueryRowContext(ctx, semanticIndexBuilderNodeSQL, ordinal).Scan(&node.Ordinal, &node.AssetID, &node.MaxLevel)
 	if err != nil {
 		return node, fmt.Errorf("read semantic index builder node %d: %w", ordinal, err)
 	}
@@ -988,7 +1052,7 @@ func (b *semanticIndexBuilder) vector(ctx context.Context, queryer semanticIndex
 	var batchID string
 	var offset int64
 	var length int
-	if err := queryer.QueryRowContext(ctx, `SELECT payload_batch_id, vector_offset, vector_length FROM build_nodes WHERE ordinal = ?`, ordinal).Scan(&batchID, &offset, &length); err != nil {
+	if err := queryer.QueryRowContext(ctx, semanticIndexBuilderVectorRefSQL, ordinal).Scan(&batchID, &offset, &length); err != nil {
 		return nil, fmt.Errorf("read semantic index builder vector ref %d: %w", ordinal, err)
 	}
 	vector, err := b.store.readSemanticVectorPayload(ctx, batchID, b.profile.EmbeddingDim(), offset, length)
@@ -1122,8 +1186,7 @@ func (b *semanticIndexBuilder) metrics() semanticIndexBuilderMetrics {
 }
 
 func (b *semanticIndexBuilder) edges(ctx context.Context, queryer semanticIndexBuilderQueryer, source int, level int) ([]semanticIndexBuilderEdge, error) {
-	rows, err := queryer.QueryContext(ctx, `SELECT neighbor_ordinal, level, rank, similarity
-		FROM build_edges WHERE source_ordinal = ? AND level = ? ORDER BY rank, neighbor_ordinal`, source, level)
+	rows, err := queryer.QueryContext(ctx, semanticIndexBuilderEdgesSQL, source, level)
 	if err != nil {
 		return nil, err
 	}
@@ -1141,7 +1204,7 @@ func (b *semanticIndexBuilder) edges(ctx context.Context, queryer semanticIndexB
 
 func (b *semanticIndexBuilder) meta(ctx context.Context, queryer semanticIndexBuilderQueryer, key string) (string, error) {
 	var value string
-	if err := queryer.QueryRowContext(ctx, `SELECT value FROM build_meta WHERE key = ?`, key).Scan(&value); err != nil {
+	if err := queryer.QueryRowContext(ctx, semanticIndexBuilderMetaSQL, key).Scan(&value); err != nil {
 		return "", fmt.Errorf("read semantic index builder %s: %w", key, err)
 	}
 	return value, nil
@@ -1164,8 +1227,7 @@ func (b *semanticIndexBuilder) setMeta(ctx context.Context, key string, value st
 }
 
 func (b *semanticIndexBuilder) setMetaWith(ctx context.Context, queryer semanticIndexBuilderQueryer, key string, value string) error {
-	_, err := queryer.ExecContext(ctx, `INSERT INTO build_meta(key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	_, err := queryer.ExecContext(ctx, semanticIndexBuilderSetMetaSQL, key, value)
 	return err
 }
 

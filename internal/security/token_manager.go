@@ -66,7 +66,14 @@ func NewTokenManager(agentID string, encodedKey string, ttl time.Duration) (*Tok
 }
 
 // MintAccessToken signs a short-lived LAN access token for a paired app device.
-func (m *TokenManager) MintAccessToken(deviceID string, audience string, now time.Time) (string, AccessTokenClaims, error) {
+func (m *TokenManager) MintAccessToken(deviceID string, audience string, now, refreshExpiresAt time.Time) (string, AccessTokenClaims, error) {
+	expiresAt := now.Add(m.ttl)
+	if refreshExpiresAt.Before(expiresAt) {
+		expiresAt = refreshExpiresAt
+	}
+	if expiresAt.Unix() <= now.Unix() {
+		return "", AccessTokenClaims{}, ErrAccessTokenExpired
+	}
 	normalizedDeviceID := strings.TrimSpace(deviceID)
 	if normalizedDeviceID == "" {
 		return "", AccessTokenClaims{}, errors.New("device id must not be empty")
@@ -88,7 +95,7 @@ func (m *TokenManager) MintAccessToken(deviceID string, audience string, now tim
 		TokenID:     tokenID,
 		KeyID:       m.keyID,
 		IssuedAt:    now.UTC().Unix(),
-		ExpiresAt:   now.UTC().Add(m.ttl).Unix(),
+		ExpiresAt:   expiresAt.Unix(),
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {

@@ -269,13 +269,14 @@ func (s *Service) CreateHostedReviewSession(deviceName string, baseURL string) (
 }
 
 // RefreshSession rotates the refresh-token family and mints a fresh access token.
-func (s *Service) RefreshSession(refreshToken string, baseURL string) (SessionBundle, error) {
+func (s *Service) RefreshSession(refreshToken, requestKey, baseURL string) (SessionBundle, error) {
 	now := time.Now().UTC()
 	normalizedRefreshToken := strings.TrimSpace(refreshToken)
 	replacementRefreshToken := s.nextRefreshToken(normalizedRefreshToken)
 	device, err := s.registry.RotateRefreshToken(
 		normalizedRefreshToken,
 		replacementRefreshToken,
+		requestKey,
 		now,
 		now.Add(defaultRefreshTokenTTL),
 	)
@@ -329,6 +330,7 @@ func (s *Service) buildSessionBundle(
 		device.DeviceID,
 		security.AudienceTimichAgent,
 		now,
+		device.RefreshTokenExpiresAt,
 	)
 	if err != nil {
 		return SessionBundle{}, err

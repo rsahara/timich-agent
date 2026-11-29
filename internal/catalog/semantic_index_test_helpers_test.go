@@ -257,7 +257,7 @@ func TestSemanticIndexBuilderRollsBackEdgesWithCheckpoint(t *testing.T) {
 	}
 	if _, err := builder.db.ExecContext(ctx, `CREATE TRIGGER fail_next_ordinal
 		BEFORE UPDATE OF value ON build_meta
-		WHEN OLD.key = 'next_ordinal'
+		WHEN OLD.key = 'next_ordinal' AND NEW.value = '2'
 		BEGIN
 			SELECT RAISE(ABORT, 'checkpoint failure');
 		END`); err != nil {
@@ -435,7 +435,9 @@ func TestSemanticIndexBuilderAbruptTerminationResumesCommittedChunk(t *testing.T
 		checks := 0
 		builder.checkpoint = func(context.Context) error {
 			checks++
-			if checks == semanticIndexBuilderTransactionSize+2 {
+			// Exit after inserting the first node of the second chunk so its
+			// prepared edge writes must roll back while the first chunk survives.
+			if checks == semanticIndexBuilderTransactionSize+4 {
 				os.Exit(exitCode)
 			}
 			return nil
@@ -492,6 +494,14 @@ func TestSemanticIndexBuilderAbruptTerminationResumesCommittedChunk(t *testing.T
 	}
 	if next != semanticIndexBuilderTransactionSize {
 		t.Fatalf("resumed next ordinal = %d, want committed chunk %d", next, semanticIndexBuilderTransactionSize)
+	}
+	var uncommittedEdges int
+	if err := builder.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM build_edges
+		WHERE source_ordinal >= ? OR neighbor_ordinal >= ?`, next, next).Scan(&uncommittedEdges); err != nil {
+		t.Fatalf("read edges after abrupt exit: %v", err)
+	}
+	if uncommittedEdges != 0 {
+		t.Fatalf("uncommitted chunk left %d edges after abrupt exit", uncommittedEdges)
 	}
 	if err := builder.Build(context.Background()); err != nil {
 		t.Fatalf("resume builder after abrupt exit: %v", err)

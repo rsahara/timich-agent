@@ -1,6 +1,7 @@
 package mediaapi
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -213,8 +214,20 @@ func NewMux(runtime *runtimestate.AgentRuntime) http.Handler {
 			return
 		}
 
+		var requestKey string
+		if values := r.Header.Values("X-Timich-Refresh-Key"); len(values) > 0 {
+			requestKey = values[0]
+			raw, err := base64.StdEncoding.Strict().DecodeString(requestKey)
+			if len(values) != 1 || err != nil || len(raw) != 32 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "invalid_request", "message": "Invalid refresh request key.",
+				})
+				return
+			}
+		}
 		sessionBundle, err := runtime.RefreshAppSession(
 			request.RefreshToken,
+			requestKey,
 			requestBaseURL(r),
 		)
 		if err != nil {
@@ -819,7 +832,7 @@ func writeRefreshError(w http.ResponseWriter, err error) {
 	errorCode := "session_refresh_failed"
 	message := "Could not refresh the app session."
 	switch {
-	case errors.Is(err, store.ErrRefreshTokenNotFound), errors.Is(err, store.ErrRefreshTokenExpired):
+	case errors.Is(err, store.ErrRefreshTokenNotFound), errors.Is(err, store.ErrRefreshTokenExpired), errors.Is(err, security.ErrAccessTokenExpired):
 		status = http.StatusUnauthorized
 		errorCode = "refresh_token_invalid"
 		message = "The refresh token is not valid anymore."

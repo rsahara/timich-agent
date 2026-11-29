@@ -1211,6 +1211,7 @@ func (s *CatalogStore) semanticIndexJobState(ctx context.Context, sourceKey stri
 }
 
 func (s *CatalogStore) PublishNextSemanticIndexJob(ctx context.Context, sourceKeys []string, profile semanticEmbeddingProfile, startedAt time.Time) (SemanticIndexPublishResult, error) {
+	publicationStarted := time.Now()
 	if s == nil || s.db == nil {
 		return SemanticIndexPublishResult{}, ErrCatalogNotConfigured
 	}
@@ -1254,11 +1255,14 @@ func (s *CatalogStore) PublishNextSemanticIndexJob(ctx context.Context, sourceKe
 		return failJob(err)
 	}
 
+	prepareStarted := time.Now()
 	builder, err := s.prepareSemanticIndexBuilder(ctx, job, profile)
 	if err != nil {
 		return failJob(err)
 	}
 	defer builder.Close()
+	prepareElapsed := time.Since(prepareStarted)
+	log.Printf("timich-agent semantic hnsw prepare completed source_key=%s model=%s generation=%d prepare_elapsed=%s", job.SourceKey, profile.ModelID(), job.AssetGeneration, prepareElapsed)
 	indexedVectorCount, err := builder.metaInt(ctx, builder.db, "node_count")
 	if err != nil {
 		return failJob(err)
@@ -1267,6 +1271,7 @@ func (s *CatalogStore) PublishNextSemanticIndexJob(ctx context.Context, sourceKe
 	if err != nil {
 		return failJob(err)
 	}
+	statusStarted := time.Now()
 	status, err := s.SemanticBackfillStatus(ctx, job.SourceKey, profileStatus)
 	if err != nil {
 		return failJob(err)
@@ -1274,18 +1279,27 @@ func (s *CatalogStore) PublishNextSemanticIndexJob(ctx context.Context, sourceKe
 	status.IndexedVectorCount = indexedVectorCount
 	status.IndexedGeneration = job.AssetGeneration
 	status = semanticBackfillStatusAfterCompletedIndexJob(status, completedAt)
+	statusElapsed := time.Since(statusStarted)
 	transitionCtx, cancelTransition := context.WithTimeout(context.Background(), semanticIndexJobTransitionTimeout)
 	defer cancelTransition()
+	finalizeStarted := time.Now()
 	if err := s.finalizeSemanticIndexJob(transitionCtx, job, profile, status, completedAt); err != nil {
 		return failJob(err)
 	}
+	finalizeElapsed := time.Since(finalizeStarted)
+	activateStarted := time.Now()
 	if err := s.activateSemanticBinaryManifest(ctx, job.SourceKey, profile, manifest); err != nil {
 		return failJob(err)
 	}
+	activateElapsed := time.Since(activateStarted)
+	cleanupStarted := time.Now()
 	if cleanupErr := s.cleanupSemanticBinaryIndexGenerations(context.Background(), job.SourceKey, profile, &job.AssetGeneration, true); cleanupErr != nil {
 		log.Printf("timich-agent semantic binary index generation cleanup failed source_key=%s model=%s generation=%d error=%v", job.SourceKey, profile.ModelID(), job.AssetGeneration, cleanupErr)
 	}
 	builder.Remove()
+	log.Printf("timich-agent semantic hnsw publication completed source_key=%s model=%s generation=%d prepare_elapsed=%s status_elapsed=%s finalize_elapsed=%s activate_elapsed=%s cleanup_elapsed=%s total_elapsed=%s",
+		job.SourceKey, profile.ModelID(), job.AssetGeneration,
+		prepareElapsed, statusElapsed, finalizeElapsed, activateElapsed, time.Since(cleanupStarted), time.Since(publicationStarted))
 	return SemanticIndexPublishResult{
 		Published:          true,
 		SourceKey:          job.SourceKey,
@@ -1582,8 +1596,19 @@ func (s *CatalogStore) publishSemanticBackfillIndex(ctx context.Context, job *se
 		return time.Time{}, semanticBinaryActiveManifest{}, err
 	}
 	binaryElapsed := time.Since(binaryStarted)
+	manifestStarted := time.Now()
+	manifest, err := s.prepareSemanticBinaryActiveManifest(ctx, job.SourceKey, profile, job.AssetGeneration)
+	if err != nil {
+		return time.Time{}, semanticBinaryActiveManifest{}, err
+	}
+	manifestElapsed := time.Since(manifestStarted)
+	membershipStarted := time.Now()
+	if err := s.ensureSemanticBinaryMembership(ctx, manifest); err != nil {
+		return time.Time{}, semanticBinaryActiveManifest{}, err
+	}
+	membershipElapsed := time.Since(membershipStarted)
 	metrics := builder.metrics()
-	log.Printf("timich-agent semantic hnsw build completed source_key=%s model=%s generation=%d nodes=%d resume_ordinal=%d ef_construction=%d dot_backend=%q synchronous=NORMAL build_elapsed=%s binary_elapsed=%s vector_cache_limit_bytes=%d vector_cache_peak_bytes=%d vector_cache_hits=%d vector_cache_misses=%d vector_prefetch_queries=%d vector_prefetched=%d",
+	log.Printf("timich-agent semantic hnsw build completed source_key=%s model=%s generation=%d nodes=%d resume_ordinal=%d ef_construction=%d dot_backend=%q synchronous=NORMAL build_elapsed=%s binary_elapsed=%s manifest_elapsed=%s membership_elapsed=%s vector_cache_limit_bytes=%d vector_cache_peak_bytes=%d vector_cache_hits=%d vector_cache_misses=%d vector_prefetch_queries=%d vector_prefetched=%d",
 		job.SourceKey,
 		profile.ModelID(),
 		job.AssetGeneration,
@@ -1591,8 +1616,10 @@ func (s *CatalogStore) publishSemanticBackfillIndex(ctx context.Context, job *se
 		resumeOrdinal,
 		semanticHNSWEfConstruction,
 		semanticDotBackend(profile.EmbeddingDim()),
-		buildElapsed.Round(time.Millisecond),
-		binaryElapsed.Round(time.Millisecond),
+		buildElapsed,
+		binaryElapsed,
+		manifestElapsed,
+		membershipElapsed,
 		semanticIndexBuilderVectorCacheMaxBytes,
 		metrics.VectorCachePeakBytes,
 		metrics.VectorCacheHits,
@@ -1600,13 +1627,6 @@ func (s *CatalogStore) publishSemanticBackfillIndex(ctx context.Context, job *se
 		metrics.VectorPrefetchQueries,
 		metrics.VectorPrefetched,
 	)
-	manifest, err := s.prepareSemanticBinaryActiveManifest(ctx, job.SourceKey, profile, job.AssetGeneration)
-	if err != nil {
-		return time.Time{}, semanticBinaryActiveManifest{}, err
-	}
-	if err := s.ensureSemanticBinaryMembership(ctx, manifest); err != nil {
-		return time.Time{}, semanticBinaryActiveManifest{}, err
-	}
 	return publishedAt, manifest, nil
 }
 

@@ -1067,6 +1067,27 @@ func (s *CatalogStore) ensureCatalogQueryIndexes(ctx context.Context) error {
 			sql: `CREATE INDEX IF NOT EXISTS idx_local_asset_locations_root_asset_status
 				ON local_asset_locations(source_key, root_key, asset_id, status)`,
 		},
+		{
+			name: "idx_local_assets_failed_thumbnails",
+			sql: `CREATE INDEX IF NOT EXISTS idx_local_assets_failed_thumbnails
+				ON local_assets(source_key, asset_id) WHERE thumbnail_status = 'failed'`,
+		},
+		{
+			name: "idx_semantic_vectors_failed",
+			sql: `CREATE INDEX IF NOT EXISTS idx_semantic_vectors_failed
+				ON semantic_vectors(source_key, upstream_asset_id, model_id) WHERE status = 'failed'`,
+		},
+		{
+			name: "idx_local_asset_locations_source_id",
+			sql: `CREATE INDEX IF NOT EXISTS idx_local_asset_locations_source_id
+				ON local_asset_locations(source_key, id)`,
+		},
+		{
+			name: "idx_local_asset_locations_verification_failed",
+			sql: `CREATE INDEX IF NOT EXISTS idx_local_asset_locations_verification_failed
+				ON local_asset_locations(source_key, id)
+				WHERE status = 'active' AND content_verification_error IS NOT NULL`,
+		},
 	}
 	for _, statement := range statements {
 		if _, err := s.db.ExecContext(ctx, statement.sql); err != nil {

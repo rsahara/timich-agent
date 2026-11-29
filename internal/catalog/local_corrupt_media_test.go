@@ -99,22 +99,23 @@ func TestLocalCorruptMediaFailuresAreIsolatedFromGallery(t *testing.T) {
 		t.Fatalf("timeline page = %+v, want only the renderable asset", page)
 	}
 
-	diagnostics, err := service.LocalFailureDiagnosticRows(context.Background(), sourceKey)
+	diagnostics, err := collectLocalFailureDiagnosticRows(service, context.Background(), sourceKey)
 	if err != nil {
-		t.Fatalf("LocalFailureDiagnosticRows() error = %v", err)
+		t.Fatalf("VisitLocalFailureDiagnosticRows() error = %v", err)
 	}
-	if len(diagnostics) != 3 {
-		t.Fatalf("failure diagnostics = %#v, want three content-level failures", diagnostics)
+	if len(diagnostics) != 5 {
+		t.Fatalf("failure diagnostics = %#v, want all five paths for three failed assets", diagnostics)
 	}
 	failurePaths := map[string]bool{}
 	for _, diagnostic := range diagnostics {
-		if diagnostic.FailureKind != "thumbnail" || diagnostic.Status != "failed" ||
+		if diagnostic.RootKey != "nas-media" ||
+			diagnostic.FailureKind != "thumbnail" || diagnostic.Status != "failed" ||
 			!strings.Contains(diagnostic.LastError, "synthetic decoder rejected empty or corrupt media") {
 			t.Fatalf("failure diagnostic = %+v, want a decoder thumbnail failure", diagnostic)
 		}
 		failurePaths[diagnostic.RelativePath] = true
 	}
-	for _, path := range []string{"corrupt-restart-marker.jpg", "truncated-scan.jpg", "empty-a.mp4"} {
+	for _, path := range []string{"corrupt-restart-marker.jpg", "truncated-scan.jpg", "empty-a.mp4", "empty-b.mp4", "empty-c.mp4"} {
 		if !failurePaths[path] {
 			t.Fatalf("failure diagnostics paths = %#v, want %q", failurePaths, path)
 		}

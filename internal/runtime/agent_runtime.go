@@ -1246,20 +1246,20 @@ func (a *AgentRuntime) runLocalDatasourceDiscoveryScan(ctx context.Context, sour
 	return LocalDatasourcePhase0ScanResponse{Phase0: []catalog.LocalPhase0ScanResult{phase0}}, nil
 }
 
-func (a *AgentRuntime) LocalPhase0DiagnosticRows(ctx context.Context, sourceKey string) ([]catalog.LocalPhase0DiagnosticRow, error) {
+func (a *AgentRuntime) VisitLocalPhase0DiagnosticRows(ctx context.Context, sourceKey string, visit func(catalog.LocalPhase0DiagnosticRow) error) error {
 	catalogService := a.catalogService()
 	if catalogService == nil {
-		return nil, catalog.ErrNoDatasourceConfigured
+		return catalog.ErrNoDatasourceConfigured
 	}
-	return catalogService.LocalPhase0DiagnosticRows(ctx, sourceKey)
+	return catalogService.VisitLocalPhase0DiagnosticRows(ctx, sourceKey, visit)
 }
 
-func (a *AgentRuntime) LocalFailureDiagnosticRows(ctx context.Context, sourceKey string) ([]catalog.LocalFailureDiagnosticRow, error) {
+func (a *AgentRuntime) VisitLocalFailureDiagnosticRows(ctx context.Context, sourceKey string, visit func(catalog.LocalFailureDiagnosticRow) error) error {
 	catalogService := a.catalogService()
 	if catalogService == nil {
-		return nil, catalog.ErrNoDatasourceConfigured
+		return catalog.ErrNoDatasourceConfigured
 	}
-	return catalogService.LocalFailureDiagnosticRows(ctx, sourceKey)
+	return catalogService.VisitLocalFailureDiagnosticRows(ctx, sourceKey, visit)
 }
 
 func (a *AgentRuntime) OpenSemanticEmbeddingFailureDiagnostics(ctx context.Context) (*catalog.SemanticEmbeddingFailureDiagnostics, error) {
@@ -1714,6 +1714,13 @@ func probeUploadTempDirectory(dir string, root config.UploadRootConfig) (err err
 	}
 	if err != nil {
 		return fmt.Errorf("reopen upload file for reading and writing after ownership change: %w", err)
+	}
+	info, err := probe.Stat()
+	if err == nil {
+		err = stampUploadCaptureTime(probe, info.ModTime().Add(-time.Hour).Truncate(time.Second))
+	}
+	if err != nil {
+		return fmt.Errorf("set upload file modification time after ownership change: %w", err)
 	}
 	return nil
 }
@@ -2238,8 +2245,8 @@ func (a *AgentRuntime) CreateHostedReviewSession(deviceName string, baseURL stri
 }
 
 // RefreshAppSession rotates an app-device refresh token family and returns a new session bundle.
-func (a *AgentRuntime) RefreshAppSession(refreshToken string, baseURL string) (pairing.SessionBundle, error) {
-	return a.pairing.RefreshSession(refreshToken, baseURL)
+func (a *AgentRuntime) RefreshAppSession(refreshToken, requestKey, baseURL string) (pairing.SessionBundle, error) {
+	return a.pairing.RefreshSession(refreshToken, requestKey, baseURL)
 }
 
 // AuthenticateAccessToken verifies the app bearer token used for media/catalog access.
