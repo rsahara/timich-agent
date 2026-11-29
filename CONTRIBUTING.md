@@ -19,6 +19,9 @@ Good standalone-repository changes include:
 
 ## Local Setup
 
+See [Development](docs/development.md) for source builds and smoke tests, and
+the [documentation index](docs/README.md) for API and configuration references.
+
 Requirements:
 
 - Go 1.26 or newer

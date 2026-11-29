@@ -271,6 +271,7 @@ paths:
     get:
       operationId: exportLocalDatasourcePhase0Diagnostics
       summary: Export local datasource Phase 0 diagnostics as CSV.
+      description: Streams all matching discovery rows until the download completes or the client cancels.
       security:
         - AdminBearerAuth: []
       responses:
@@ -280,6 +281,7 @@ paths:
     get:
       operationId: exportLocalDatasourceFailureDiagnostics
       summary: Export local datasource failure diagnostics as CSV.
+      description: Streams failure rows, including each active file location of a failed thumbnail asset in the currently configured root.
       security:
         - AdminBearerAuth: []
       responses:

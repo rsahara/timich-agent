@@ -13,15 +13,25 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/rsahara/timich-agent/internal/config"
 )
 
+func sha1File(root config.UploadRootConfig, relativePath string) (int64, string, error) {
+	file, size, digest, err := openHashedUploadTempFile(root, relativePath)
+	if file != nil {
+		file.Close()
+	}
+	return size, digest, err
+}
+
 func TestUploadOwnershipReadinessAfterChown(t *testing.T) {
 	const childFlag = "TIMICH_UPLOAD_PROBE_TEST_CHILD"
-	if os.Getenv(childFlag) != "1" {
+	childMode := os.Getenv(childFlag)
+	if childMode == "" {
 		if os.Geteuid() != 0 {
 			t.Skip("requires root to launch a child with only CAP_CHOWN")
 		}
@@ -45,23 +55,40 @@ func TestUploadOwnershipReadinessAfterChown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		child := exec.Command(executable, "-test.run=^TestUploadOwnershipReadinessAfterChown$", "-test.v")
-		child.Env = append(os.Environ(), childFlag+"=1")
-		child.SysProcAttr = &syscall.SysProcAttr{
-			Credential:  &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)},
-			AmbientCaps: []uintptr{unix.CAP_CHOWN},
+		for _, withTimestampPermission := range []bool{false, true} {
+			caps := []uintptr{unix.CAP_CHOWN}
+			mode := "chown"
+			if withTimestampPermission {
+				if effectiveUploadTestCapabilities(t)&(1<<unix.CAP_FOWNER) == 0 {
+					t.Log("skipping timestamp-capable child without CAP_FOWNER")
+					continue
+				}
+				caps = append(caps, unix.CAP_FOWNER)
+				mode = "chown-and-fowner"
+			}
+			child := exec.Command(executable, "-test.run=^TestUploadOwnershipReadinessAfterChown$", "-test.v")
+			child.Env = append(os.Environ(), childFlag+"="+mode)
+			child.SysProcAttr = &syscall.SysProcAttr{
+				Credential:  &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)},
+				AmbientCaps: caps,
+			}
+			output, err := child.CombinedOutput()
+			if err != nil {
+				t.Fatalf("limited-capability child failed: %v\n%s", err, output)
+			}
+			t.Logf("%s", output)
 		}
-		output, err := child.CombinedOutput()
-		if err != nil {
-			t.Fatalf("limited-capability child failed: %v\n%s", err, output)
-		}
-		t.Logf("%s", output)
 		return
 	}
 
 	capabilities := effectiveUploadTestCapabilities(t)
-	if os.Geteuid() == 0 || capabilities != 1<<unix.CAP_CHOWN {
-		t.Fatalf("expected non-root child with only CAP_CHOWN, uid=%d capabilities=%x", os.Geteuid(), capabilities)
+	expectedCapabilities := uint64(1 << unix.CAP_CHOWN)
+	canSetTimestamp := childMode == "chown-and-fowner"
+	if canSetTimestamp {
+		expectedCapabilities |= 1 << unix.CAP_FOWNER
+	}
+	if os.Geteuid() == 0 || capabilities != expectedCapabilities {
+		t.Fatalf("unexpected child uid=%d capabilities=%x for %s", os.Geteuid(), capabilities, childMode)
 	}
 	account, err := user.Lookup("nobody")
 	if err != nil {
@@ -119,6 +146,10 @@ func TestUploadOwnershipReadinessAfterChown(t *testing.T) {
 				if status.Status != "blocked" || status.Writable || !strings.Contains(status.Message, "reopen upload file") {
 					t.Fatalf("unexpected status: %+v", status)
 				}
+			} else if !canSetTimestamp {
+				if status.Status != "blocked" || status.Writable || !strings.Contains(status.Message, "set upload file modification time") {
+					t.Fatalf("expected timestamp permission failure: %+v", status)
+				}
 			} else {
 				if status.Status != "ready" || !status.Writable {
 					t.Fatalf("shared-group write was blocked: %+v", status)
@@ -134,6 +165,10 @@ func TestUploadOwnershipReadinessAfterChown(t *testing.T) {
 				}
 				if size, _, err := sha1File(root, temp); err != nil || size != position {
 					t.Fatalf("checksum read size=%d, want %d, err=%v", size, position, err)
+				}
+				capturedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+				if err := setUploadTempCaptureTime(root, temp, capturedAt); err != nil {
+					t.Fatal(err)
 				}
 				final := "phone/date/image.jpg"
 				if err := finalizeUploadFile(root, temp, final); err != nil {
@@ -157,7 +192,9 @@ func TestUploadOwnershipReadinessAfterChown(t *testing.T) {
 			}
 		})
 	}
-	testUploadOwnershipStickyDirectories(t, account.Username, group.Name)
+	if !canSetTimestamp {
+		testUploadOwnershipStickyDirectories(t, account.Username, group.Name)
+	}
 }
 
 func testUploadOwnershipStickyDirectories(t *testing.T, ownerUser, ownerGroup string) {
@@ -200,8 +237,8 @@ func testUploadOwnershipStickyDirectories(t *testing.T, ownerUser, ownerGroup st
 					if status.Status != "blocked" || status.Writable || !strings.Contains(status.Message, "remove") {
 						t.Errorf("expected temp removal failure: %+v", status)
 					}
-				} else if status.Status != "ready" || !status.Writable {
-					t.Errorf("sticky root blocked usable storage: %+v", status)
+				} else if status.Status != "blocked" || !strings.Contains(status.Message, "set upload file modification time") {
+					t.Errorf("expected timestamp permission failure: %+v", status)
 				}
 				for _, directory := range []string{root.Path, tempDir} {
 					probes, err := filepath.Glob(filepath.Join(directory, ".timich-upload-*-check-*"))

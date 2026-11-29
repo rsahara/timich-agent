@@ -13,6 +13,51 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
+  parameters:
+    RefreshKey:
+      in: header
+      name: X-Timich-Refresh-Key
+      description: >
+        Optional secret unique to this refresh token. Repeat the same value
+        on LAN or Reach to recover the same replacement and expiry while it
+        is current. Encode 32 bytes in standard Base64 and omit from logs.
+      schema:
+        type: string
+        format: byte
+        minLength: 44
+        maxLength: 44
+  requestBodies:
+    SessionRefresh:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SessionRefreshRequest"
+  responses:
+    RefreshedSession:
+      description: Refreshed device-scoped session bundle.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SessionBundle"
+    InvalidRefreshRequest:
+      description: Could not parse the session refresh request or its refresh key.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InvalidRefreshToken:
+      description: Refresh token is not valid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    RefreshFailed:
+      description: The Agent could not complete the session refresh.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
   schemas:
     UploadSyncCapability:
       type: object
@@ -211,9 +256,9 @@ components:
         agentId:
           type: string
           description: >
-            Optional agent identifier used by the relay server to bootstrap a
-            Remote Browsing refresh route for a LAN-paired device before any relay
-            refresh-token mapping exists. Local agents ignore this field.
+            Include the paired Agent ID on every Reach request, including retries.
+            Reach requires it when the refresh token's route is missing or expired.
+            Local agents ignore this field.
     SessionBundle:
       type: object
       required:
@@ -225,6 +270,7 @@ components:
         - baseURL
         - accessMode
         - accessTokenExpiresAt
+        - refreshTokenExpiresAt
       properties:
         accessToken:
           type: string
@@ -245,6 +291,10 @@ components:
         accessTokenExpiresAt:
           type: string
           format: date-time
+        refreshTokenExpiresAt:
+          type: string
+          format: date-time
+          description: Expiry of this refresh generation, preserved when the same update is retried.
         certificateFingerprint:
           type: string
     Asset:
@@ -552,31 +602,19 @@ paths:
     post:
       operationId: refreshAgentSession
       summary: Rotate the device refresh token and mint a fresh access token.
+      parameters:
+        - $ref: "#/components/parameters/RefreshKey"
       requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/SessionRefreshRequest"
+        $ref: "#/components/requestBodies/SessionRefresh"
       responses:
         "200":
-          description: Refreshed device-scoped session bundle.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/SessionBundle"
+          $ref: "#/components/responses/RefreshedSession"
         "400":
-          description: Could not parse the session refresh request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+          $ref: "#/components/responses/InvalidRefreshRequest"
         "401":
-          description: Refresh token is not valid.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+          $ref: "#/components/responses/InvalidRefreshToken"
+        "500":
+          $ref: "#/components/responses/RefreshFailed"
   /v1/assets/search/capabilities:
     get:
       operationId: getAssetSearchCapabilities

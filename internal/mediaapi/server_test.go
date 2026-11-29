@@ -89,6 +89,20 @@ func TestMuxRootOnlyServesRouteIndex(t *testing.T) {
 	}
 }
 
+func TestRefreshRejectsMalformedRequestKey(t *testing.T) {
+	t.Parallel()
+	valid := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	for _, values := range [][]string{{""}, {"short"}, {valid, valid}} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/session/refresh", strings.NewReader(`{"refreshToken":"token"}`))
+		request.Header["X-Timich-Refresh-Key"] = values
+		w := httptest.NewRecorder()
+		NewMux(nil).ServeHTTP(w, request)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("invalid request key: got HTTP %d", w.Code)
+		}
+	}
+}
+
 func TestAppRequestTimingPreservesResponseAndSanitizesTraceID(t *testing.T) {
 	t.Parallel()
 

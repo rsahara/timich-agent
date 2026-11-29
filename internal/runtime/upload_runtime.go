@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -31,8 +32,9 @@ const (
 var ErrUploadRequestInvalid = errors.New("upload request invalid")
 
 var (
-	ErrUploadChecksumMismatch  = errors.New("upload checksum mismatch")
-	ErrUploadFinalPathConflict = errors.New("upload final path conflict")
+	ErrUploadChecksumMismatch       = errors.New("upload checksum mismatch")
+	ErrUploadFinalPathConflict      = errors.New("upload final path conflict")
+	errUploadCaptureTimeUnsupported = errors.New("filesystem cannot represent upload capture time")
 )
 
 // AppUploadStateResponse is the app-facing upload policy and status for the
@@ -406,10 +408,11 @@ func (a *AgentRuntime) CompleteUploadSession(deviceID string, uploadID string, i
 		return UploadSessionActionResponse{}, ErrUploadPolicyInvalid
 	}
 
-	tempSize, tempSHA1, err := sha1File(root, session.TempRelativePath)
+	tempFile, tempSize, tempSHA1, err := openHashedUploadTempFile(root, session.TempRelativePath)
 	if err != nil {
 		return UploadSessionActionResponse{}, err
 	}
+	defer tempFile.Close()
 	if session.ExpectedSizeBytes != nil && tempSize != *session.ExpectedSizeBytes {
 		return UploadSessionActionResponse{}, ErrUploadRequestInvalid
 	}
@@ -430,7 +433,7 @@ func (a *AgentRuntime) CompleteUploadSession(deviceID string, uploadID string, i
 		Encoding:  "hex",
 		Digest:    finalSHA1,
 	}}
-	uploaded, err := a.reserveAndFinalizeUploadWithRetry(root, session, baseRelativePath, checksums, now)
+	uploaded, err := a.reserveAndFinalizeUploadWithRetry(root, session, tempFile, baseRelativePath, checksums, now)
 	if err != nil {
 		return UploadSessionActionResponse{}, err
 	}
@@ -966,19 +969,20 @@ func uploadRootChildPath(rootPath string, relativePath string) (string, error) {
 	return fullPath, nil
 }
 
-func sha1File(root config.UploadRootConfig, tempRelativePath string) (int64, string, error) {
-	exists, err := uploadTempDirExists(root)
+func openHashedUploadTempFile(root config.UploadRootConfig, tempRelativePath string) (*os.File, int64, string, error) {
+	if _, err := uploadTempAbsolutePath(root, tempRelativePath); err != nil {
+		return nil, 0, "", err
+	}
+	file, err := openUploadStagingFile(root.Path, path.Clean(tempRelativePath))
 	if err != nil {
-		return 0, "", err
+		return nil, 0, "", err
 	}
-	if !exists {
-		return 0, "", os.ErrNotExist
-	}
-	fullPath, err := uploadTempAbsolutePath(root, tempRelativePath)
+	size, checksum, err := sha1OpenUploadFile(file)
 	if err != nil {
-		return 0, "", err
+		file.Close()
+		return nil, 0, "", err
 	}
-	return sha1RegularFile(fullPath)
+	return file, size, checksum, nil
 }
 
 func sha1RegularFile(fullPath string) (int64, string, error) {
@@ -986,7 +990,7 @@ func sha1RegularFile(fullPath string) (int64, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return 0, "", ErrUploadPolicyInvalid
 	}
 	file, err := os.Open(fullPath)
@@ -994,13 +998,67 @@ func sha1RegularFile(fullPath string) (int64, string, error) {
 		return 0, "", err
 	}
 	defer file.Close()
-	hasher := sha1.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return 0, "", err
-	}
-	return info.Size(), hex.EncodeToString(hasher.Sum(nil)), nil
+	return sha1OpenUploadFile(file)
 }
 
+func sha1OpenUploadFile(file *os.File) (int64, string, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, "", ErrUploadPolicyInvalid
+	}
+	hasher := sha1.New()
+	size, err := io.Copy(hasher, file)
+	if err != nil {
+		return 0, "", err
+	}
+	return size, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func (a *AgentRuntime) setVerifiedUploadCaptureTime(root config.UploadRootConfig, file *os.File, capturedAt time.Time, uploadID string) error {
+	tempDir, err := uploadTempRelativeDir(root)
+	if err != nil {
+		return err
+	}
+	probeID, err := randomUploadID()
+	if err != nil {
+		return err
+	}
+	// Orphan cleanup uses the same key and skips files held by this lock.
+	releaseProbe := a.uploadSessions.lock(probeID)
+	defer releaseProbe()
+	// A filesystem can silently clamp a timestamp. Try it on a disposable
+	// file first so an interrupted upload cannot retain a clamped media mtime.
+	probe, cleanup, err := createUploadTimestampProbe(root.Path, tempDir, probeID+".part")
+	if err != nil {
+		return err
+	}
+	probeErr := stampUploadCaptureTime(probe, capturedAt)
+	if err := cleanup(); err != nil {
+		return err
+	}
+	if errors.Is(probeErr, errUploadCaptureTimeUnsupported) {
+		log.Printf("timich-agent upload warning upload_id=%s reason=capture_mtime_unrepresentable", uploadID)
+		return nil
+	}
+	if probeErr != nil {
+		return probeErr
+	}
+	return stampUploadCaptureTime(file, capturedAt)
+}
+
+func verifyUploadCaptureTime(file *os.File, capturedAt time.Time) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.ModTime().Unix() != capturedAt.Unix() {
+		return errUploadCaptureTimeUnsupported
+	}
+	return nil
+}
 func finalizeUploadFile(root config.UploadRootConfig, tempRelativePath string, finalRelativePath string) error {
 	exists, err := uploadTempDirExists(root)
 	if err != nil {
@@ -1243,19 +1301,18 @@ func (a *AgentRuntime) recoverPendingUploadAssetLocked(asset store.UploadedAsset
 	if !ok {
 		return asset, false, nil
 	}
-	tempPath, err := uploadTempAbsolutePath(root, session.TempRelativePath)
+	tempFile, size, digest, err := openHashedUploadTempFile(root, session.TempRelativePath)
 	if err != nil {
-		return store.UploadedAsset{}, false, err
-	}
-	if tempOK, err := uploadedFileMatches(tempPath, asset.ExpectedSizeBytes, asset.Checksums); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return asset, false, nil
 		}
 		return store.UploadedAsset{}, false, err
-	} else if !tempOK {
+	}
+	defer tempFile.Close()
+	if !uploadedChecksumMatches(size, digest, asset.ExpectedSizeBytes, asset.Checksums) {
 		return asset, false, nil
 	}
-	uploaded, err := a.reserveAndFinalizeUploadWithRetry(root, session, asset.FinalRelativePath, asset.Checksums, time.Now().UTC())
+	uploaded, err := a.reserveAndFinalizeUploadWithRetry(root, session, tempFile, asset.FinalRelativePath, asset.Checksums, time.Now().UTC())
 	if err != nil {
 		if errors.Is(err, ErrUploadFinalPathConflict) {
 			return asset, false, nil
@@ -1269,10 +1326,18 @@ func (a *AgentRuntime) recoverPendingUploadAssetLocked(asset store.UploadedAsset
 func (a *AgentRuntime) reserveAndFinalizeUploadWithRetry(
 	root config.UploadRootConfig,
 	session store.UploadSession,
+	tempFile *os.File,
 	baseRelativePath string,
 	checksums []store.UploadChecksum,
 	now time.Time,
 ) (store.UploadedAsset, error) {
+	// Both completion and temp-file recovery have verified the bytes. Set the
+	// date before any final path becomes visible to the media scanner.
+	if session.CapturedAt != nil {
+		if err := a.setVerifiedUploadCaptureTime(root, tempFile, *session.CapturedAt, session.UploadID); err != nil {
+			return store.UploadedAsset{}, fmt.Errorf("set upload temp file capture time: %w", err)
+		}
+	}
 	for attempt := 0; attempt < 1000; attempt++ {
 		finalRelativePath := suffixedUploadRelativePath(baseRelativePath, attempt)
 		asset, err := a.uploads.ReserveUploadCommit(store.UploadCommitInput{
@@ -1294,6 +1359,21 @@ func (a *AgentRuntime) reserveAndFinalizeUploadWithRetry(
 			}
 			return store.UploadedAsset{}, err
 		}
+		tempPath, err := uploadTempAbsolutePath(root, session.TempRelativePath)
+		if err != nil {
+			return store.UploadedAsset{}, err
+		}
+		verified, err := tempFile.Stat()
+		if err != nil {
+			return store.UploadedAsset{}, err
+		}
+		current, err := os.Lstat(tempPath)
+		if err != nil {
+			return store.UploadedAsset{}, err
+		}
+		if !os.SameFile(verified, current) {
+			return store.UploadedAsset{}, ErrUploadPolicyInvalid
+		}
 		if err := finalizeUploadFile(root, session.TempRelativePath, finalRelativePath); err != nil {
 			if errors.Is(err, ErrUploadFinalPathConflict) {
 				continue
@@ -1310,23 +1390,27 @@ func uploadedFileMatches(fullPath string, expectedSize *int64, checksums []store
 	if err != nil {
 		return false, err
 	}
+	return uploadedChecksumMatches(size, digest, expectedSize, checksums), nil
+}
+
+func uploadedChecksumMatches(size int64, digest string, expectedSize *int64, checksums []store.UploadChecksum) bool {
 	if expectedSize != nil && size != *expectedSize {
-		return false, nil
+		return false
 	}
 	for _, checksum := range checksums {
 		if strings.ToLower(strings.TrimSpace(checksum.Algorithm)) != "sha1" {
 			continue
 		}
 		if strings.ToLower(strings.TrimSpace(checksum.Encoding)) != "hex" {
-			return false, nil
+			return false
 		}
 		expected, err := normalizeSHA1Hex(checksum.Digest)
 		if err != nil {
-			return false, nil
+			return false
 		}
-		return digest == expected, nil
+		return digest == expected
 	}
-	return false, nil
+	return false
 }
 
 func randomUploadID() (string, error) {

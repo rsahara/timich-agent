@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -66,6 +67,7 @@ func TestDeviceRegistryStoreCreateRedeemAndRotate(t *testing.T) {
 	rotated, err := registry.RotateRefreshToken(
 		device.CurrentRefreshToken,
 		"replacement-refresh-token",
+		"",
 		now.Add(2*time.Minute),
 		now.Add(48*time.Hour),
 	)
@@ -84,6 +86,7 @@ func TestDeviceRegistryStoreCreateRedeemAndRotate(t *testing.T) {
 	recovered, err := registry.RotateRefreshToken(
 		device.CurrentRefreshToken,
 		"replacement-refresh-token",
+		"",
 		now.Add(3*time.Minute),
 		now.Add(48*time.Hour),
 	)
@@ -96,6 +99,7 @@ func TestDeviceRegistryStoreCreateRedeemAndRotate(t *testing.T) {
 	advanced, err := registry.RotateRefreshToken(
 		rotated.CurrentRefreshToken,
 		"next-refresh-token",
+		"",
 		now.Add(4*time.Minute),
 		now.Add(72*time.Hour),
 	)
@@ -108,6 +112,7 @@ func TestDeviceRegistryStoreCreateRedeemAndRotate(t *testing.T) {
 	if _, err := registry.RotateRefreshToken(
 		device.CurrentRefreshToken,
 		"replacement-refresh-token",
+		"",
 		now.Add(5*time.Minute),
 		now.Add(72*time.Hour),
 	); !errors.Is(err, ErrRefreshTokenNotFound) {
@@ -134,6 +139,7 @@ func TestDeviceRegistryStorePreviousGenerationExpiresAfterReplayGrace(t *testing
 	if _, err := registry.RotateRefreshToken(
 		device.CurrentRefreshToken,
 		"replacement-refresh-token",
+		"",
 		rotatedAt,
 		currentExpiresAt,
 	); err != nil {
@@ -147,6 +153,7 @@ func TestDeviceRegistryStorePreviousGenerationExpiresAfterReplayGrace(t *testing
 	if _, err := registry.RotateRefreshToken(
 		device.CurrentRefreshToken,
 		"replacement-refresh-token",
+		"",
 		rotatedAt.Add(previousRefreshTokenReplayGrace-time.Second),
 		currentExpiresAt,
 	); err != nil {
@@ -155,10 +162,75 @@ func TestDeviceRegistryStorePreviousGenerationExpiresAfterReplayGrace(t *testing
 	if _, err := registry.RotateRefreshToken(
 		device.CurrentRefreshToken,
 		"replacement-refresh-token",
+		"",
 		rotatedAt.Add(previousRefreshTokenReplayGrace),
 		currentExpiresAt.Add(30*24*time.Hour),
 	); !errors.Is(err, ErrRefreshTokenNotFound) {
 		t.Fatalf("RotateRefreshToken(previous at replay grace) error = %v, want %v", err, ErrRefreshTokenNotFound)
+	}
+}
+
+func TestRetryLastRefreshAfterRestart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	registry, err := LoadOrCreateDeviceRegistry(dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC().Add(-24 * time.Hour)
+	device, err := registry.CreateHostedDevice("iPhone", start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := device.CurrentRefreshToken
+	const key = "original-secret-request-key"
+	expiry := start.Add(30 * 24 * time.Hour)
+	committed, err := registry.RotateRefreshToken(source, "successor", key, start, expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, deviceRegistryFileName))
+	if err != nil || strings.Contains(string(data), key) || strings.Contains(string(data), source) {
+		t.Fatal("expected a readable registry containing only credential hashes")
+	}
+	registry, err = LoadOrCreateDeviceRegistry(dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryAt := start.Add(24 * time.Hour)
+	for _, wrongKey := range []string{"", "different-device-key"} {
+		if _, err := registry.RotateRefreshToken(source, "successor", wrongKey, retryAt, expiry); !errors.Is(err, ErrRefreshTokenNotFound) {
+			t.Fatalf("delayed retry without the original key: %v", err)
+		}
+	}
+	if _, err := registry.RotateRefreshToken("different-source", "successor", key, retryAt, expiry); !errors.Is(err, ErrRefreshTokenNotFound) {
+		t.Fatalf("request key with a different source: %v", err)
+	}
+	var retries sync.WaitGroup
+	for range 2 {
+		retries.Go(func() {
+			replayed, err := registry.RotateRefreshToken(source, "successor", key, retryAt, expiry.Add(24*time.Hour))
+			if err != nil || replayed.CurrentRefreshToken != committed.CurrentRefreshToken || replayed.DeviceID != device.DeviceID ||
+				!replayed.LastRefreshedAt.Equal(start) || !replayed.RefreshTokenExpiresAt.Equal(expiry) {
+				t.Errorf("replay changed the committed rotation: %v", err)
+			}
+		})
+	}
+	retries.Wait()
+	if _, err := registry.RotateRefreshToken(source, "successor", key, expiry, expiry.Add(time.Hour)); !errors.Is(err, ErrRefreshTokenExpired) {
+		t.Fatalf("retry at expiry: %v", err)
+	}
+	if _, err := registry.RotateRefreshToken("successor", "next", "next-key", retryAt, expiry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.RotateRefreshToken(source, "successor", key, retryAt, expiry); !errors.Is(err, ErrRefreshTokenNotFound) {
+		t.Fatalf("retry after a subsequent rotation: %v", err)
+	}
+	if err := registry.RevokeDevice(device.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.RotateRefreshToken("successor", "next", "next-key", retryAt, expiry); !errors.Is(err, ErrRefreshTokenNotFound) {
+		t.Fatalf("retry after revocation: %v", err)
 	}
 }
 
@@ -178,6 +250,7 @@ func TestDeviceRegistryStoreCapsPersistedPredecessorReplayGraceOnLoad(t *testing
 	if _, err := registry.RotateRefreshToken(
 		device.CurrentRefreshToken,
 		"replacement-refresh-token",
+		"",
 		now.Add(time.Minute),
 		now.Add(30*24*time.Hour),
 	); err != nil {
@@ -653,7 +726,8 @@ func TestDeviceRegistryStoreLoadsLegacyPlaintextRefreshToken(t *testing.T) {
 	rotated, err := registry.RotateRefreshToken(
 		"legacy-refresh-token",
 		"replacement-refresh-token",
-		expiresAt,
+		"",
+		expiresAt.Add(-time.Second),
 		now.Add(48*time.Hour),
 	)
 	if err != nil {

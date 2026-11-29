@@ -882,9 +882,9 @@ func TestLocalContentVerificationFailureAppearsInFailureDiagnostics(t *testing.T
 		t.Fatalf("seed content verification failure: %v", err)
 	}
 
-	rows, err := service.LocalFailureDiagnosticRows(context.Background(), "1111111111111111")
+	rows, err := collectLocalFailureDiagnosticRows(service, context.Background(), "1111111111111111")
 	if err != nil {
-		t.Fatalf("LocalFailureDiagnosticRows() error = %v", err)
+		t.Fatalf("VisitLocalFailureDiagnosticRows() error = %v", err)
 	}
 	var found bool
 	for _, row := range rows {

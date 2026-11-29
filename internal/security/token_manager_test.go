@@ -20,7 +20,7 @@ func TestTokenManagerMintAndVerifyTimichAgentAudience(t *testing.T) {
 	}
 
 	now := time.Date(2026, 4, 11, 0, 0, 0, 0, time.UTC)
-	token, claims, err := manager.MintAccessToken("device-456", AudienceTimichAgent, now)
+	token, claims, err := manager.MintAccessToken("device-456", AudienceTimichAgent, now, now.Add(24*time.Hour))
 	if err != nil {
 		t.Fatalf("MintAccessToken() error = %v", err)
 	}
@@ -65,11 +65,15 @@ func TestTokenManagerRejectsWrongAudience(t *testing.T) {
 	}
 
 	now := time.Date(2026, 4, 11, 0, 0, 0, 0, time.UTC)
-	token, _, err := manager.MintAccessToken("device-456", AudienceTimichAgent, now)
+	limit := now.Add(45 * time.Minute)
+	token, claims, err := manager.MintAccessToken("device-456", AudienceTimichAgent, now, limit)
 	if err != nil {
 		t.Fatalf("MintAccessToken() error = %v", err)
 	}
 
+	if claims.ExpiresAt != limit.Unix() {
+		t.Fatal("access token exceeds the refresh generation's remaining lifetime")
+	}
 	_, err = manager.VerifyAccessToken(token, "timich-server", now.Add(30*time.Minute))
 	if !errors.Is(err, ErrAccessTokenInvalid) {
 		t.Fatalf("VerifyAccessToken() error = %v, want %v", err, ErrAccessTokenInvalid)

@@ -2220,9 +2220,14 @@ func TestLocalPhase0DiagnosticRowsIncludeLocationState(t *testing.T) {
 	if _, err := service.RunLocalMetadataBatch(context.Background(), 10); err != nil {
 		t.Fatalf("RunLocalMetadataBatch() error = %v", err)
 	}
-	rows, err := service.LocalPhase0DiagnosticRows(context.Background(), "1111111111111111")
+	var rows []LocalPhase0DiagnosticRow
+	collect := func(row LocalPhase0DiagnosticRow) error {
+		rows = append(rows, row)
+		return nil
+	}
+	err = service.VisitLocalPhase0DiagnosticRows(context.Background(), "1111111111111111", collect)
 	if err != nil {
-		t.Fatalf("LocalPhase0DiagnosticRows() error = %v", err)
+		t.Fatalf("VisitLocalPhase0DiagnosticRows() error = %v", err)
 	}
 	if len(rows) != 1 {
 		t.Fatalf("diagnostic rows length = %d, want 1: %#v", len(rows), rows)
@@ -2241,15 +2246,133 @@ func TestLocalPhase0DiagnosticRowsIncludeLocationState(t *testing.T) {
 	if _, err := service.RunLocalReconciliationScan(context.Background(), "1111111111111111"); err != nil {
 		t.Fatalf("RunLocalReconciliationScan(after remove) error = %v", err)
 	}
-	rows, err = service.LocalPhase0DiagnosticRows(context.Background(), "1111111111111111")
+	rows = nil
+	err = service.VisitLocalPhase0DiagnosticRows(context.Background(), "1111111111111111", collect)
 	if err != nil {
-		t.Fatalf("LocalPhase0DiagnosticRows(after remove) error = %v", err)
+		t.Fatalf("VisitLocalPhase0DiagnosticRows(after remove) error = %v", err)
 	}
 	if len(rows) != 1 ||
 		rows[0].LocationStatus != "missing" ||
 		rows[0].ReasonCode != "phase0_absent" ||
 		rows[0].StatusReason != "phase0_absent" {
 		t.Fatalf("missing diagnostic rows = %#v, want one phase0_absent row", rows)
+	}
+}
+
+func collectLocalFailureDiagnosticRows(service *Service, ctx context.Context, sourceKey string) ([]LocalFailureDiagnosticRow, error) {
+	var rows []LocalFailureDiagnosticRow
+	err := service.VisitLocalFailureDiagnosticRows(ctx, sourceKey, func(row LocalFailureDiagnosticRow) error {
+		rows = append(rows, row)
+		return nil
+	})
+	return rows, err
+}
+
+func TestLocalDiagnosticPagesReleaseReadSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const sourceKey = "1111111111111111"
+	service, err := NewServiceWithOptions([]config.DatasourceConfig{{
+		SourceKey: sourceKey, Name: "NAS Photos", Kind: config.DatasourceKindLocalFiles, RootKey: "current",
+	}}, ServiceOptions{DataDir: t.TempDir(), LocalRoots: []config.LocalMediaRootConfig{{Key: "current", Path: t.TempDir()}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	db := service.catalog.db
+	if _, err := db.Exec(`INSERT INTO local_assets
+		(source_key, asset_id, sha1_hex, media_type, filename, captured_at, captured_at_source,
+		visibility_status, thumbnail_status, first_seen_at, updated_at)
+		VALUES (?, 'asset', 'hash', 'video', 'video.mp4', '', '', 'active', 'failed', '', ''),
+			(?, 'a-no-current-path', 'another-hash', 'video', 'old.mp4', '', '', 'active', 'failed', '', '')`, sourceKey, sourceKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`WITH RECURSIVE n(id) AS (
+		VALUES(0) UNION ALL SELECT id + 1 FROM n WHERE id < ?
+	) INSERT INTO local_asset_locations
+		(source_key, root_key, asset_id, relative_path, size_bytes, mtime, fast_signature, status, first_seen_at, last_seen_at, updated_at)
+		SELECT ?, CASE WHEN id = 0 THEN 'previous' ELSE 'current' END, 'asset',
+		printf('%04d.mp4', id), 0, '', '', 'active', '', '', '' FROM n`, localDiagnosticPageSize+1, sourceKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO local_scan_root_state
+		(source_key, root_key, root_status, phase0_status, updated_at)
+		VALUES (?, 'previous', 'missing', 'failed', '')`, sourceKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE local_asset_locations SET content_verification_error = 'read failed'
+		WHERE source_key = ? AND root_key = 'previous'`, sourceKey); err != nil {
+		t.Fatal(err)
+	}
+
+	checkpoint := func() {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE local_assets SET updated_at = updated_at || 'x'`); err != nil {
+			t.Fatal(err)
+		}
+		var busy, frames, checkpointed int
+		if err := db.QueryRow(`PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &frames, &checkpointed); err != nil {
+			t.Fatal(err)
+		}
+		if frames == 0 || frames != checkpointed {
+			t.Fatalf("checkpoint during callback = %d/%d frames, want all written frames", checkpointed, frames)
+		}
+	}
+
+	var discoveryCount int
+	err = service.VisitLocalPhase0DiagnosticRows(ctx, sourceKey, func(row LocalPhase0DiagnosticRow) error {
+		if discoveryCount == 0 {
+			checkpoint()
+		}
+		if want := fmt.Sprintf("%04d.mp4", discoveryCount); row.RelativePath != want {
+			t.Fatalf("discovery path = %q, want %q", row.RelativePath, want)
+		}
+		discoveryCount++
+		return nil
+	})
+	if err != nil || discoveryCount != localDiagnosticPageSize+2 {
+		t.Fatalf("discovery count = %d, error = %v", discoveryCount, err)
+	}
+
+	var failureCount int
+	var noPathCount int
+	history := make(map[string]LocalFailureDiagnosticRow)
+	err = service.VisitLocalFailureDiagnosticRows(ctx, "", func(row LocalFailureDiagnosticRow) error {
+		if row.FailureKind != "thumbnail" {
+			history[row.FailureKind] = row
+			return nil
+		}
+		if failureCount == 0 && noPathCount == 0 {
+			checkpoint()
+			// Add the asset's first path after reading the first page. Its failure
+			// must already have been emitted and must not be emitted a second time.
+			if _, err := db.Exec(`INSERT INTO local_asset_locations
+				(source_key, root_key, asset_id, relative_path, size_bytes, mtime, fast_signature,
+				status, first_seen_at, last_seen_at, updated_at)
+				VALUES (?, 'current', 'a-no-current-path', 'new.mp4', 0, '', '', 'active', '', '', '')`, sourceKey); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if row.AssetID == "a-no-current-path" {
+			noPathCount++
+			if row.RootKey != "" || row.RelativePath != "" || row.FailureKind != "thumbnail" {
+				t.Fatalf("pathless failure row = %+v", row)
+			}
+			return nil
+		}
+		failureCount++
+		if want := fmt.Sprintf("%04d.mp4", failureCount); row.RootKey != "current" || row.RelativePath != want || row.FailureKind != "thumbnail" {
+			t.Fatalf("failure row = %+v, want current root and path %q", row, want)
+		}
+		return nil
+	})
+	if err != nil || failureCount != localDiagnosticPageSize+1 || noPathCount != 1 {
+		t.Fatalf("failure counts = %d with paths and %d without paths, error = %v", failureCount, noPathCount, err)
+	}
+	if history["media_discovery"].RootKey != "previous" ||
+		history["content_verification"].RootKey != "previous" ||
+		history["content_verification"].RelativePath != "0000.mp4" {
+		t.Fatalf("failure export omitted old-root diagnostics: %+v", history)
 	}
 }
 
@@ -2337,9 +2460,9 @@ func TestLocalFailureDiagnosticRowsIncludeErrorDetails(t *testing.T) {
 		t.Fatalf("LocalDatasourceScanStatuses() = %+v, want one failed embedding job", statuses)
 	}
 
-	rows, err := service.LocalFailureDiagnosticRows(context.Background(), "1111111111111111")
+	rows, err := collectLocalFailureDiagnosticRows(service, context.Background(), "1111111111111111")
 	if err != nil {
-		t.Fatalf("LocalFailureDiagnosticRows() error = %v", err)
+		t.Fatalf("VisitLocalFailureDiagnosticRows() error = %v", err)
 	}
 	failures := map[string]LocalFailureDiagnosticRow{}
 	for _, row := range rows {
@@ -3743,9 +3866,9 @@ func TestAdminLocalWorkReadModelsExcludeStaleRootGeneration(t *testing.T) {
 	assertAssetProcessingStat(t, stats, AssetProcessingStageMetadata, AssetProcessingStatusFailed, 1, 2)
 	assertAssetProcessingStat(t, stats, AssetProcessingStageThumbnails, AssetProcessingStatusRunning, 0, 0)
 
-	diagnostics, err := service.LocalFailureDiagnosticRows(context.Background(), "1111111111111111")
+	diagnostics, err := collectLocalFailureDiagnosticRows(service, context.Background(), "1111111111111111")
 	if err != nil {
-		t.Fatalf("LocalFailureDiagnosticRows() error = %v", err)
+		t.Fatalf("VisitLocalFailureDiagnosticRows() error = %v", err)
 	}
 	if len(diagnostics) != 1 || diagnostics[0].Status != "failed" || diagnostics[0].FailureKind != localMetadataJobKind {
 		t.Fatalf("current-generation diagnostics = %+v, want one metadata failure", diagnostics)
@@ -5118,9 +5241,9 @@ func TestLocalThumbnailRequeueIsAsynchronousPrioritizedAndIdempotent(t *testing.
 	if len(statuses) != 1 || statuses[0].PendingThumbnailJobs != 1 || statuses[0].QueuedThumbnailJobs != 1 || statuses[0].FailedThumbnailJobs != 0 {
 		t.Fatalf("status after requeue = %+v, want one queued and no failed thumbnail assets", statuses)
 	}
-	diagnostics, err := service.LocalFailureDiagnosticRows(context.Background(), "1111111111111111")
+	diagnostics, err := collectLocalFailureDiagnosticRows(service, context.Background(), "1111111111111111")
 	if err != nil {
-		t.Fatalf("LocalFailureDiagnosticRows() after requeue error = %v", err)
+		t.Fatalf("VisitLocalFailureDiagnosticRows() after requeue error = %v", err)
 	}
 	if len(diagnostics) != 0 {
 		t.Fatalf("failure diagnostics after requeue = %+v, want none", diagnostics)

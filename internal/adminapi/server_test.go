@@ -4394,7 +4394,7 @@ func TestDevicesListAndRevoke(t *testing.T) {
 	if revokeRecorder.Code != http.StatusNoContent {
 		t.Fatalf("revoke status = %d, want 204 body=%s", revokeRecorder.Code, revokeRecorder.Body.String())
 	}
-	if _, err := runtime.RefreshAppSession(created.RefreshToken, "https://timich.example"); !errors.Is(err, store.ErrRefreshTokenNotFound) {
+	if _, err := runtime.RefreshAppSession(created.RefreshToken, "", "https://timich.example"); !errors.Is(err, store.ErrRefreshTokenNotFound) {
 		t.Fatalf("RefreshAppSession() error = %v, want %v", err, store.ErrRefreshTokenNotFound)
 	}
 }
