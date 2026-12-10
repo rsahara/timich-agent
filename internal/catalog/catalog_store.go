@@ -120,11 +120,17 @@ type MirrorSyncResult struct {
 }
 
 type CatalogStore struct {
+	compactCache                  compactSearchCache
+	compactMigration              compactMigration
+	compactPublishMu              sync.Mutex
+	compactVerifyOnce             sync.Once
+	compactVerifySlot             chan struct{}
 	root                          string
 	path                          string
 	db                            *sql.DB
 	readDB                        *sql.DB
 	backgroundReadDB              *sql.DB
+	semanticReadDB                *sql.DB
 	semanticBinaryIntegrityMu     sync.Mutex
 	semanticBinaryIntegrity       map[string]semanticBinaryIntegrityCacheEntry
 	semanticVectorPayloadMu       sync.Mutex
@@ -237,6 +243,15 @@ func LoadOrCreateCatalogStore(dataDir string) (*CatalogStore, error) {
 		return nil, err
 	}
 	store.backgroundReadDB = backgroundReadDB
+	// A semantic snapshot can live across HDD scoring. Isolate those readers
+	// from Gallery and close their connections as soon as requests finish.
+	semanticReadDB, err := openCatalogReadOnlyDB(context.Background(), path, catalogReadConns)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	semanticReadDB.SetMaxIdleConns(0)
+	store.semanticReadDB = semanticReadDB
 	return store, nil
 }
 
@@ -438,9 +453,15 @@ func (s *CatalogStore) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.compactCache.close()
 	var err error
+	if s.semanticReadDB != nil {
+		err = s.semanticReadDB.Close()
+	}
 	if s.backgroundReadDB != nil {
-		err = s.backgroundReadDB.Close()
+		if closeErr := s.backgroundReadDB.Close(); err == nil {
+			err = closeErr
+		}
 	}
 	if s.readDB != nil {
 		if closeErr := s.readDB.Close(); err == nil {

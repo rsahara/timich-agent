@@ -555,6 +555,34 @@ func semanticRuntimeProbePNG() []byte {
 	return output.Bytes()
 }
 
+func (m *semanticONNXRuntimeManager) prepareText(ctx context.Context, modelID, space string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	process := m.processes[semanticONNXRuntimeKey(catalog.SemanticModelRuntimeLayout{ModelID: modelID, VectorSpaceID: space})]
+	url := ""
+	if process != nil && process.status == semanticONNXRuntimeStatusRunning {
+		url = process.serverURL
+	}
+	m.mu.Unlock()
+	if url == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(url, "/")+"/prepare-text", strings.NewReader("{}"))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err == nil {
+		defer res.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	}
+}
+
 func semanticONNXRuntimeEndpointHealthy(serverURL string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 	defer cancel()

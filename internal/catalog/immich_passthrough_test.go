@@ -72,7 +72,7 @@ func TestImmichPassthroughSearchUsesImmichWithoutCatalogSync(t *testing.T) {
 		t.Fatalf("SyncDatasourceMirror() error = %v, want ErrCatalogNotConfigured", err)
 	}
 
-	capabilities := service.SearchCapabilities()
+	capabilities := service.SearchCapabilities(t.Context())
 	if len(capabilities.QueryModes) != 3 || capabilities.Semantic != nil {
 		t.Fatalf("SearchCapabilities() = %#v, want Immich query modes without Timich semantic status", capabilities)
 	}
@@ -434,7 +434,7 @@ func TestImmichPassthroughCachesFilteredStatisticsAndConvertsExclusiveUpperBound
 		}, nil
 	})}
 
-	search := func(pageIndex int, mediaTypes ...string) AssetSearchPage {
+	search := func(pageIndex int, skipExactTotal bool, mediaTypes ...string) AssetSearchPage {
 		t.Helper()
 		page, err := service.SearchAssets(AssetSearchRequest{
 			Collection: AssetCollectionRequest{
@@ -444,7 +444,8 @@ func TestImmichPassthroughCachesFilteredStatisticsAndConvertsExclusiveUpperBound
 					CapturedAt: &AssetSearchCapturedTime{To: &to},
 				},
 			},
-			Page: AssetSearchPageRequest{Index: pageIndex, Size: 60},
+			Page:           AssetSearchPageRequest{Index: pageIndex, Size: 60},
+			SkipExactTotal: skipExactTotal,
 		})
 		if err != nil {
 			t.Fatalf("SearchAssets(page=%d) error = %v", pageIndex, err)
@@ -452,15 +453,21 @@ func TestImmichPassthroughCachesFilteredStatisticsAndConvertsExclusiveUpperBound
 		return page
 	}
 
-	if page := search(0); page.Total != 6 || page.TotalAccuracy != TotalAccuracyExact {
+	if page := search(0, false); page.Total != 6 || page.TotalAccuracy != TotalAccuracyExact {
 		t.Fatalf("first SearchAssets() = %#v, want exact statistics total", page)
 	}
-	if page := search(1); page.Total != 6 || page.TotalAccuracy != TotalAccuracyExact {
+	if page := search(1, false); page.Total != 6 || page.TotalAccuracy != TotalAccuracyExact {
 		t.Fatalf("second SearchAssets() = %#v, want cached exact statistics total", page)
 	}
-	_ = search(0, "image")
-	if metadataRequests != 3 || statisticsRequests != 2 {
-		t.Fatalf("requests metadata=%d statistics=%d, want filtered total cached by filter key", metadataRequests, statisticsRequests)
+	_ = search(0, false, "image")
+	if page := search(0, true, "video"); page.Total != 0 || page.TotalAccuracy != TotalAccuracyExact {
+		t.Fatalf("lookahead SearchAssets() = %#v, want empty upstream page", page)
+	}
+	if page := search(1, true); page.Boundary == nil || page.Boundary.Kind != BoundaryPastEnd || page.Total != 0 || page.TotalAccuracy != TotalAccuracyLowerBound {
+		t.Fatalf("empty later page = %#v, want a lower bound with no statistics call", page)
+	}
+	if metadataRequests != 5 || statisticsRequests != 2 {
+		t.Fatalf("requests metadata=%d statistics=%d, want filtered totals cached by filter and skipped when requested", metadataRequests, statisticsRequests)
 	}
 }
 

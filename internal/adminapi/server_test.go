@@ -2396,7 +2396,7 @@ func TestSemanticModelsRunsSemanticIndexingBatch(t *testing.T) {
 		searchPage.Resolved.Semantic.IndexedVectorCount != 1 {
 		t.Fatalf("search semantic resolution after candidate indexing = %#v", searchPage.Resolved.Semantic)
 	}
-	capabilities := runtime.SearchCapabilities()
+	capabilities := runtime.SearchCapabilities(t.Context())
 	if capabilities.Semantic == nil ||
 		capabilities.Semantic.ModelID != "timich-multilingual-clip-small" ||
 		capabilities.Semantic.ProfileKind != "modelPack" ||

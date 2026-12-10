@@ -11,9 +11,14 @@ import (
 const (
 	catalogSemanticResultProjectionCanonical = "canonical"
 	catalogSemanticResultProjectionGallery   = "gallery"
+	catalogSemanticResultProjectionMixed     = "mixed_gallery"
 	catalogSemanticCanonicalResultChunkSize  = 200
 	catalogSemanticGalleryResultChunkSize    = 64
 )
+
+type catalogRowsQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
 
 type catalogSemanticResultResolver struct {
 	store      *CatalogStore
@@ -22,6 +27,13 @@ type catalogSemanticResultResolver struct {
 	generation int64
 	projection string
 	seen       map[string]struct{}
+}
+
+func (s *CatalogStore) semanticQueryDB() *sql.DB {
+	if s.semanticReadDB != nil {
+		return s.semanticReadDB
+	}
+	return s.queryDB()
 }
 
 func (s *CatalogStore) newCatalogSemanticResultResolver(ctx context.Context) (*catalogSemanticResultResolver, error) {
@@ -35,13 +47,28 @@ func (s *CatalogStore) newCatalogSemanticResultResolver(ctx context.Context) (*c
 		projection: catalogSemanticResultProjectionCanonical,
 		seen:       map[string]struct{}{},
 	}
-	scopeKey, supported := catalogGalleryTimelineScopeKey(readiness)
-	if !supported {
+	scopeKey, timeline := catalogGalleryTimelineScopeKey(readiness)
+	mixedScope, mixed := catalogGalleryProjectionScopeKey(readiness)
+	if !timeline && !mixed {
 		return resolver, nil
 	}
-	tx, err := s.queryDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.semanticQueryDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("begin semantic gallery result query: %w", err)
+	}
+	if mixed {
+		var valid int
+		err = tx.QueryRowContext(ctx, "SELECT 1 FROM catalog_gallery_projection_state WHERE singleton_id=? AND scope_key=?", catalogGalleryProjectionStateID, mixedScope).Scan(&valid)
+		if err == nil {
+			resolver.tx = tx
+			resolver.projection = catalogSemanticResultProjectionMixed
+			return resolver, nil
+		}
+		tx.Rollback()
+		if err == sql.ErrNoRows {
+			return resolver, nil
+		}
+		return nil, fmt.Errorf("read mixed semantic gallery scope: %w", err)
 	}
 	state, err := readCatalogGalleryTimelineState(ctx, tx, scopeKey)
 	if err != nil {
@@ -64,8 +91,15 @@ func (r *catalogSemanticResultResolver) Close() error {
 	return r.tx.Rollback()
 }
 
+func (r *catalogSemanticResultResolver) queryer() catalogRowsQueryer {
+	if r.tx != nil {
+		return r.tx
+	}
+	return r.store.queryDB()
+}
+
 func (r *catalogSemanticResultResolver) chunkSize() int {
-	if r != nil && r.projection == catalogSemanticResultProjectionGallery {
+	if r != nil && r.tx != nil {
 		return catalogSemanticGalleryResultChunkSize
 	}
 	return catalogSemanticCanonicalResultChunkSize
@@ -83,7 +117,7 @@ func (r *catalogSemanticResultResolver) resolve(
 	if scored[0].Asset.SourceKey == canonicalSemanticCorpusSourceKey {
 		return r.resolveCanonical(ctx, scored, scoreOffset, includeSemanticScores)
 	}
-	if r.tx == nil || r.projection != catalogSemanticResultProjectionGallery {
+	if r.tx == nil {
 		return r.store.canonicalAssetsForScoredSourceChunk(
 			ctx,
 			scored,
@@ -113,23 +147,17 @@ func (r *catalogSemanticResultResolver) resolveCanonical(
 		args = append(args, candidate.Asset.ID, scoreOffset+index, float64(candidate.Similarity))
 	}
 	builder.WriteString(`)`)
-	var queryer interface {
-		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-	} = r.store.queryDB()
 	sourceKeyColumn := "canonical.primary_source_key"
 	upstreamAssetIDColumn := "canonical.primary_upstream_asset_id"
 	where := "canonical.visibility_status = 'active'"
-	if r.tx != nil && r.projection == catalogSemanticResultProjectionGallery {
+	if r.tx != nil {
 		builder.WriteString(`
 			SELECT requested.score_order, requested.semantic_score,
 				gallery.canonical_asset_id, gallery.source_key, gallery.upstream_asset_id,
 				gallery.media_type, gallery.filename, gallery.captured_at, gallery.duration
 			FROM requested
-			JOIN catalog_gallery_timeline gallery
-				ON gallery.generation = ? AND gallery.canonical_asset_id = requested.canonical_asset_id
+			` + r.semanticGalleryJoin("requested.canonical_asset_id", &args) + `
 			ORDER BY requested.score_order ASC`)
-		args = append(args, r.generation)
-		queryer = r.tx
 	} else {
 		canonicalColumn := func(name string) string { return "canonical." + name }
 		var sourceArgs []any
@@ -150,7 +178,7 @@ func (r *catalogSemanticResultResolver) resolveCanonical(
 		args = append(args, sourceArgs...)
 		args = append(args, readinessArgs...)
 	}
-	rows, err := queryer.QueryContext(ctx, builder.String(), args...)
+	rows, err := r.queryer().QueryContext(ctx, builder.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("read canonical semantic results: %w", err)
 	}
@@ -191,6 +219,14 @@ func (r *catalogSemanticResultResolver) resolveCanonical(
 	return items, nil
 }
 
+func (r *catalogSemanticResultResolver) semanticGalleryJoin(id string, args *[]any) string {
+	if r.projection == catalogSemanticResultProjectionMixed {
+		return "JOIN catalog_gallery_projection gallery ON gallery.canonical_asset_id = " + id
+	}
+	*args = append(*args, r.generation)
+	return "JOIN catalog_gallery_timeline gallery ON gallery.generation = ? AND gallery.canonical_asset_id = " + id
+}
+
 func (r *catalogSemanticResultResolver) resolveGallery(
 	ctx context.Context,
 	scored []semanticScoredAsset,
@@ -215,11 +251,8 @@ func (r *catalogSemanticResultResolver) resolveGallery(
 		JOIN catalog_assets source
 			ON source.source_key = r.source_key
 			AND source.upstream_asset_id = r.upstream_asset_id
-		JOIN catalog_gallery_timeline gallery
-			ON gallery.generation = ?
-			AND gallery.canonical_asset_id = source.canonical_asset_id
+		` + r.semanticGalleryJoin("source.canonical_asset_id", &args) + `
 		ORDER BY r.score_order ASC`)
-	args = append(args, r.generation)
 	rows, err := r.tx.QueryContext(ctx, builder.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("read catalog semantic Gallery results: %w", err)

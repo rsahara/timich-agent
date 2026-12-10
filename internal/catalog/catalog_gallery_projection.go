@@ -539,7 +539,7 @@ func (s *CatalogStore) searchGalleryProjection(
 	offset := request.Page.Index * request.Page.Size
 	mediaTypes := request.Collection.Filters.MediaTypes
 	capturedAt := request.Collection.Filters.CapturedAt
-	positionSeek := len(mediaTypes) == 0 && capturedAt != nil
+	positionSeek := len(mediaTypes) == 0 && capturedAt != nil && (includeTotal || offset > 0)
 	startPosition := 0
 	endPosition := 0
 	if positionSeek {

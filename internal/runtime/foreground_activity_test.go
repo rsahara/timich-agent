@@ -87,10 +87,13 @@ func TestForegroundRequestCancelsSemanticBackgroundAssignment(t *testing.T) {
 	started := make(chan struct{})
 	finished := make(chan bool, 1)
 	go func() {
-		finished <- runtime.runForegroundCancelableBackgroundAssignment(context.Background(), func(ctx context.Context) bool {
-			close(started)
-			<-ctx.Done()
-			return false
+		finished <- runtime.runBackgroundWorkerAssignment(context.Background(), backgroundWorkerAssignment{
+			cancelOnForeground: true,
+			run: func(ctx context.Context) bool {
+				close(started)
+				<-ctx.Done()
+				return false
+			},
 		})
 	}()
 	<-started

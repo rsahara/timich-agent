@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"log"
 	"os"
@@ -723,5 +724,195 @@ func TestApplySchedulerWorkStateReplacesStaleEmbeddingFailureCount(t *testing.T)
 	got := tasks[0]
 	if got.QueuedTasks != 9 || got.FailedTasks != 1 || got.TotalTasks != 10 {
 		t.Fatalf("embeddings task = %+v, want current model queued/failed/total 9/1/10", got)
+	}
+}
+
+func TestCompactMigrationUsesSharedSearchIndexSlot(t *testing.T) {
+	workers := 0
+	a := newTestAgentRuntimeWithConfig(t, BuildInfo{}, nil, "", func(cfg *config.ResolvedConfig) {
+		cfg.WorkerRuntime.HeavyTaskWorkers = &workers
+		if err := os.MkdirAll(filepath.Join(cfg.DataDir, "catalog-state-v1", "semantic-search-indexes"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	})
+	service := a.catalogService()
+	if !service.PendingCompactIndexMigration() {
+		t.Fatal("startup did not queue existing index directory")
+	}
+	ctx := context.Background()
+	choose := func(available int, semanticActive bool) (backgroundWorkerAssignment, bool) {
+		return a.nextBackgroundWorkerAssignment(ctx, available, semanticActive, semanticIndexingSchedule{}, false, schedulerWorkState{}, true)
+	}
+	if _, ok := choose(1, false); ok {
+		t.Fatal("paused workers admitted a conversion")
+	}
+	workers = 1
+	if _, ok := choose(0, false); ok {
+		t.Fatal("conversion exceeded the worker budget")
+	}
+	if _, ok := choose(1, true); ok {
+		t.Fatal("conversion competed with a semantic assignment")
+	}
+	task, ok := choose(1, false)
+	if !ok || task.phase != "search_index" || task.workers != 1 || !task.run(ctx) {
+		t.Fatal("existing index conversion did not use one search-index worker")
+	}
+	if service.PendingCompactIndexMigration() {
+		t.Fatal("drained conversion kept the worker awake")
+	}
+	if a.backgroundWorkerSchedulerConfigured() {
+		t.Fatal("idle scheduler still configured")
+	}
+	a.backgroundWorkerActive = map[string]int{"search_index": 1}
+	if !a.backgroundWorkerSchedulerConfigured() {
+		t.Fatal("scheduler would cancel its only in-flight index assignment")
+	}
+	a.backgroundWorkerActive = nil
+}
+
+func TestCompactMigrationContinuesDuringPhotoSearchAndStopsAtShutdown(t *testing.T) {
+	a := newTestAgentRuntimeWithConfig(t, BuildInfo{}, []config.DatasourceConfig{{
+		Name: "demo", Kind: config.DatasourceKindStaticDemo, URL: writeStaticDemoManifest(t),
+	}}, "", func(cfg *config.ResolvedConfig) {
+		cfg.WorkerRuntime.HeavyTaskWorkers = runtimeTestIntPtr(1)
+		if err := os.MkdirAll(filepath.Join(cfg.DataDir, "catalog-state-v1", "semantic-search-indexes"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	task, ok := a.nextBackgroundWorkerAssignment(ctx, 1, false, semanticIndexingSchedule{}, false, schedulerWorkState{}, true)
+	if !ok || task.phase != "search_index" {
+		t.Fatal("compact migration was not scheduled")
+	}
+	// Hold the admitted assignment open across a real app-facing search.
+	started := make(chan context.Context, 1)
+	task.run = func(workerCtx context.Context) bool {
+		started <- workerCtx
+		<-workerCtx.Done()
+		return false
+	}
+	if !a.launchBackgroundWorkerAssignment(a.background.Context(), task) {
+		t.Fatal("compact migration did not start")
+	}
+	var workerCtx context.Context
+	select {
+	case workerCtx = <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	page, err := a.SearchAssetsWithContext(ctx, catalog.AssetSearchRequest{
+		Collection: catalog.AssetCollectionRequest{Kind: catalog.CollectionKindTimeline, Filters: catalog.AssetSearchFilters{MediaTypes: []string{"image"}}},
+		Page:       catalog.AssetSearchPageRequest{Size: 1}, SkipExactTotal: true,
+	})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("photo search during migration returned %d items, err=%v", len(page.Items), err)
+	}
+	if err := workerCtx.Err(); err != nil {
+		t.Fatalf("photo search interrupted the migration: %v", err)
+	}
+	a.BeginShutdown()
+	select {
+	case <-workerCtx.Done():
+	case <-ctx.Done():
+		t.Fatal("Agent shutdown did not cancel the migration")
+	}
+}
+
+func TestCompactFailureSetsIdleSchedulerRetry(t *testing.T) {
+	a := newTestAgentRuntimeWithConfig(t, BuildInfo{}, []config.DatasourceConfig{{
+		Name: "demo", Kind: config.DatasourceKindStaticDemo, URL: writeStaticDemoManifest(t),
+	}}, "", func(cfg *config.ResolvedConfig) {
+		cfg.WorkerRuntime.HeavyTaskWorkers = runtimeTestIntPtr(1)
+		dir := filepath.Join(cfg.DataDir, "catalog-state-v1", "semantic-search-indexes")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "broken.active.json"), []byte("incomplete"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	service := a.catalogService()
+	if service.MigrateCompactIndexes(t.Context(), nil) || !service.PendingCompactIndexMigration() {
+		t.Fatal("expected a deferred retry for the unreadable index")
+	}
+	delay := a.backgroundWorkerIdleInterval()
+	if delay <= 0 || delay > time.Minute {
+		t.Fatalf("idle interval after compact failure = %v, want a wake within the one-minute retry", delay)
+	}
+}
+
+func TestRetiringSchedulerHandsOffCompactRepairRequestedBySearch(t *testing.T) {
+	a := newTestAgentRuntimeWithConfig(t, BuildInfo{}, []config.DatasourceConfig{{
+		Name: "demo", Kind: config.DatasourceKindStaticDemo, URL: writeStaticDemoManifest(t),
+	}}, "", func(cfg *config.ResolvedConfig) {
+		cfg.WorkerRuntime.HeavyTaskWorkers = runtimeTestIntPtr(1)
+		if err := os.MkdirAll(filepath.Join(cfg.DataDir, "catalog-state-v1", "semantic-search-indexes"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	})
+	service := a.catalogService()
+	if !service.PendingCompactIndexMigration() {
+		t.Fatal("expected pending compact index work")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	retiring := make(chan struct{}, 1)
+	a.semanticBackfillMu.Lock()
+	a.semanticBackfillCancel = cancel
+	a.backgroundWorkerWake = retiring
+	a.semanticBackfillMu.Unlock()
+
+	// The old loop already made its idle decision but is still registered.
+	a.schedulePendingCompactMigration(service)
+	if len(retiring) != 1 {
+		t.Fatal("expected the request to wake the retiring scheduler")
+	}
+	a.finishBackgroundWorkerScheduler(ctx, retiring)
+
+	timeout := time.After(5 * time.Second)
+	for service.PendingCompactIndexMigration() {
+		select {
+		case <-timeout:
+			t.Fatal("repair still pending after the scheduler exited")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestPhotoSearchReturnsWhileSchedulerWaitsForCatalogWriter(t *testing.T) {
+	a := newTestAgentRuntimeWithConfig(t, BuildInfo{}, []config.DatasourceConfig{
+		{Name: "demo", Kind: config.DatasourceKindStaticDemo, URL: writeStaticDemoManifest(t)},
+	}, "", func(cfg *config.ResolvedConfig) {
+		cfg.WorkerRuntime.HeavyTaskWorkers = runtimeTestIntPtr(1)
+		if err := os.MkdirAll(filepath.Join(cfg.DataDir, "catalog-state-v1", "semantic-search-indexes"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !a.catalogService().PendingCompactIndexMigration() {
+		t.Fatal("expected a pending index migration")
+	}
+	db, err := sql.Open("sqlite", filepath.Join(a.config.DataDir, "catalog-state-v1", "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(context.Background(), "ROLLBACK")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	page, err := a.SearchAssetsWithContext(ctx, catalog.AssetSearchRequest{
+		Collection: catalog.AssetCollectionRequest{Kind: catalog.CollectionKindSearch, Filters: catalog.AssetSearchFilters{MediaTypes: []string{"image"}}},
+		Page:       catalog.AssetSearchPageRequest{Size: 1}, SkipExactTotal: true,
+	})
+	if err != nil || ctx.Err() != nil || len(page.Items) != 1 {
+		t.Fatalf("foreground photo search timed out or returned no results: err=%v deadline=%v size=%d", err, ctx.Err(), len(page.Items))
 	}
 }

@@ -196,6 +196,9 @@ func catalogCanCountConfiguredImmichAssets(normalized normalizedAssetSearch, rea
 
 func catalogSearchIncludesExactTotal(normalized normalizedAssetSearch) bool {
 	request := normalized.Request
+	if request.SkipExactTotal {
+		return false
+	}
 	if request.Page.Index == 0 || request.Collection.Kind != CollectionKindTimeline {
 		return true
 	}

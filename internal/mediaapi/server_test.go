@@ -602,6 +602,7 @@ func TestProtectedRoutesRejectInvalidAuthorization(t *testing.T) {
 		path   string
 	}{
 		{name: "search capabilities", method: http.MethodGet, path: "/v1/assets/search/capabilities"},
+		{name: "search preparation", method: http.MethodPost, path: "/v1/assets/search/prepare"},
 		{name: "session validation", method: http.MethodGet, path: "/v1/session/validate"},
 		{name: "asset search", method: http.MethodPost, path: "/v1/assets/search"},
 		{name: "asset metadata", method: http.MethodGet, path: "/v1/assets/asset-1"},
@@ -710,6 +711,7 @@ func TestMuxRejectsUnsupportedMethods(t *testing.T) {
 		{name: "refresh session", method: http.MethodGet, path: "/v1/session/refresh"},
 		{name: "validate session", method: http.MethodPost, path: "/v1/session/validate"},
 		{name: "search capabilities", method: http.MethodPost, path: "/v1/assets/search/capabilities"},
+		{name: "search preparation", method: http.MethodGet, path: "/v1/assets/search/prepare"},
 		{name: "search assets", method: http.MethodGet, path: "/v1/assets/search"},
 		{name: "upload policy", method: http.MethodPost, path: "/v1/uploads/me"},
 		{name: "create upload", method: http.MethodGet, path: "/v1/uploads/sessions"},
@@ -1060,4 +1062,30 @@ func newUploadTestRuntime(t *testing.T, uploadRoots ...config.UploadRootConfig) 
 		}
 	})
 	return runtime
+}
+
+func TestSearchPreparationAcceptedOverMediaAPI(t *testing.T) {
+	a := newUploadTestRuntime(t)
+	session, err := a.CreateHostedSession("Search", "https://timich.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewMux(a)
+	for _, tc := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{http.MethodPost, "/v1/assets/search/prepare", http.StatusAccepted},
+		{http.MethodGet, "/v1/assets/search/capabilities", http.StatusOK},
+		{http.MethodGet, "/v1/assets/search/capabilities?prepare=semantic", http.StatusOK},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != tc.status {
+			t.Fatalf("%s %s: got %d, want %d", tc.method, tc.path, response.Code, tc.status)
+		}
+	}
 }

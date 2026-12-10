@@ -72,7 +72,31 @@ availability, but release publication still needs final license/SBOM review for
 the Alpine package dependency set.
 
 For ONNX SigLIP 2 model packs, the Agent can manage a long-lived local runtime
-server. Native bundles auto-detect `semantic-runtime/siglip2-onnx/server.py`
+process with independent text and image inference sessions. Current SigLIP 2
+runtime packs load each session on demand and release it after two idle minutes.
+An authenticated search-screen preparation request loads the selected text
+session and reads the compact search index concurrently, outside the relay
+request. Concurrent requests share the same bounded preparation. A failed ONNX
+session load marks the runtime unavailable for 30 seconds before retry. Older installed runtime
+packs continue serving embeddings with their existing model-loading behavior.
+Update the runtime pack to gain lazy model loading. The image vectors retain
+their model and vector-space identities across this runtime update.
+
+To measure first-page search on existing local data, set
+`TIMICH_COMPACT_BENCH_DB` to the catalog database, `TIMICH_COMPACT_BENCH_INDEX`
+to a published generation file, and `TIMICH_COMPACT_BENCH_MODEL_PORT` to its
+running loopback encoder port. Put `TMPDIR` on a volume with room for the
+derived file. The benchmark opens the catalog and FP32 file read-only and
+performs the migration in its own temporary directory.
+
+```sh
+go test ./internal/catalog -run '^$' -bench '^BenchmarkCompactCatalogSearch$' -benchtime=20x -v
+```
+
+For media/date searches without keywords, run `BenchmarkCatalogFilterFirstPage`
+with `-benchtime=1x` and the catalog database path.
+
+Native bundles auto-detect `semantic-runtime/siglip2-onnx/server.py`
 next to `timich-agent`; if a bundle-local `.venv` or `venv` Python is present
 under that directory it is used, otherwise the Agent falls back to `python3` on
 `PATH`. Override this with `semanticRuntime.onnxRuntime.serverPath`,
