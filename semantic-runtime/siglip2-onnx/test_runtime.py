@@ -1,6 +1,7 @@
 """Exercise real preprocessing without downloading model weights."""
 
 from io import BytesIO
+import math
 from contextlib import nullcontext
 from pathlib import Path
 import unittest
@@ -61,6 +62,21 @@ class IdleModelSessionTests(unittest.TestCase):
         self.assertEqual(create.call_count, 2)
         runtime.text_session.expire(now.return_value + runtime.text_session.idle_seconds)
         self.assertTrue(runtime.inspect()["canEmbed"])
+
+    @patch("server.time.monotonic")
+    @patch("server.ort.InferenceSession")
+    def test_expires_at_the_idle_deadline_when_monotonic_precision_changes(self, create, now):
+        # Crossing 512 seconds changes the float resolution of the timestamp.
+        now.return_value = math.nextafter(400.0, math.inf)
+        text = IdleModelSession(Path("text.onnx"), "cpu")
+        with text.acquire():
+            pass
+        deadline = now.return_value + text.idle_seconds
+        text.expire(math.nextafter(deadline, -math.inf))
+        self.assertIsNotNone(text.session)
+        text.expire(deadline)
+        self.assertIsNone(text.session)
+        create.assert_called_once()
 
     @patch("server.ort.InferenceSession")
     def test_loads_only_the_used_model_and_expires_after_the_last_lease(self, create):
