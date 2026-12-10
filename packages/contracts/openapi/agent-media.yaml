@@ -329,6 +329,10 @@ components:
           $ref: "#/components/schemas/AssetCollectionRequest"
         page:
           $ref: "#/components/schemas/AssetSearchPageRequest"
+        skipExactTotal:
+          type: boolean
+          default: false
+          description: Allows the Agent to omit separate exact-total work and return a lower bound when more results are available.
     AssetCollectionRequest:
       type: object
       required:
@@ -631,6 +635,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AssetSearchCapabilities"
+        "401":
+          description: App session bearer token is missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/assets/search/prepare:
+    post:
+      operationId: prepareSemanticSearch
+      summary: Prepare the local text encoder and search index.
+      description: >
+        Send an empty request when a search screen opens. Concurrent requests
+        share the same background preparation. Remote Browsing requires full access.
+      security:
+        - bearerAuth: []
+      responses:
+        "202":
+          description: Semantic preparation was requested. Concurrent requests share one background job.
         "401":
           description: App session bearer token is missing or invalid.
           content:

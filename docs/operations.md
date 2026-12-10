@@ -131,6 +131,40 @@ short ffmpeg preflight against a generated JPEG fixture and show the detected ve
 decoders, poster-smoke status, and last error when the helper is present but not
 usable.
 
+## Existing semantic indexes after an update
+
+When an indexed library already has a published `.tidx` file, the Agent reads
+its FP32 vectors in a shared heavyweight search-index worker and writes a sibling
+`.tidx.sq8` file. The worker starts each index during a quiet period and
+continues building it while the gallery, search and media endpoints serve
+requests. Setting `heavyTaskWorkers` to zero pauses new assignments. Agent
+shutdown cancels an ongoing conversion. A completed file is verified on
+first use and remains usable after a restart with workers paused.
+During conversion, searches read the original FP32 vectors sequentially. Pages
+use the same relevance order before and after the derived file becomes ready.
+For a media or date filter, the Agent delays near-duplicates among the first
+80 matching candidates. This can change where a burst photo appears compared
+with earlier Agent versions. A completed file is bound to the original index
+checksum and published atomically. A restart resumes
+conversion by rebuilding an unfinished file. The first search that detects a
+missing or invalid derived file queues its repair, even when the last background
+worker is going idle. After a temporary conversion failure, the scheduler wakes
+for a retry in one minute when workers are enabled. Newly published generations use the same conversion
+process. When publication overlaps a date or media filter, the search can still
+resolve matching asset IDs from the index it already opened.
+
+For about 349,000 vectors of dimension 768, allow about 265 MiB of additional
+disk space per published index plus space for an in-progress replacement.
+The original model, FP32 index and image embeddings are reused. Search reads
+nearby FP32 candidates directly. Up to 4,096 known matches can use an
+already warm compact cache or read selected blocks without loading the entire
+index first. Its gallery snapshots use a
+bounded read-only pool that releases connections when the search ends. Search can
+temporarily share one compact index in memory and releases the reference after
+two minutes of inactivity. With multiple source indexes, the first cached index
+stays available across pages and the other indexes stream from disk. Operators can confirm conversion in the Agent log
+with `compact semantic index ready` and identify searches using `compact SQ8`.
+
 ## Updating the Agent
 
 Release bundles publish an immutable, tag-qualified
@@ -151,6 +185,15 @@ published with that release. Semantic-enabled releases include a
 `semantic-models.json` registry, and the Admin UI can download the recommended
 model pack and platform runtime pack from that registry when semantic search is
 enabled.
+
+Existing ONNX installations use the server from the installed platform runtime
+pack. To enable on-demand model loading and release idle sessions after two
+minutes, open **Semantic Models** in Admin and choose **Install runtime pack**
+when the registry offers the updated version for your platform. The existing
+model and embeddings are reused. Until the updated pack is available, the
+installed pack can continue serving searches. Installations that explicitly set
+`TIMICH_AGENT_SEMANTIC_ONNX_SERVER_PATH` should point it to the updated server
+and restart the Agent.
 
 ### Reconciliation and Indexed Immich Sync
 

@@ -39,22 +39,24 @@ type semanticIndexingSchedule struct {
 }
 
 type backgroundWorkerAssignment struct {
-	phase   string
-	workers int
-	planned int
-	run     func(context.Context) bool
+	phase              string
+	workers            int
+	planned            int
+	cancelOnForeground bool
+	run                func(context.Context) bool
 }
 
 // StartBackgroundWorkerScheduler starts the unified heavy background worker
 // scheduler. Media discovery runs outside this scheduler; metadata and later
 // datasource processing phases are assigned here.
 func (a *AgentRuntime) StartBackgroundWorkerScheduler() bool {
-	if a == nil {
-		return false
-	}
 	if !a.backgroundWorkerSchedulerConfigured() {
 		return false
 	}
+	return a.startConfiguredBackgroundWorkerScheduler()
+}
+
+func (a *AgentRuntime) startConfiguredBackgroundWorkerScheduler() bool {
 	a.semanticBackfillMu.Lock()
 	defer a.semanticBackfillMu.Unlock()
 	if a.semanticBackfillCancel != nil {
@@ -68,22 +70,14 @@ func (a *AgentRuntime) StartBackgroundWorkerScheduler() bool {
 	wake := make(chan struct{}, 1)
 	a.semanticBackfillCancel = cancel
 	a.backgroundWorkerWake = wake
-	if catalogService := a.catalogService(); catalogService != nil {
-		resetCtx, resetCancel := context.WithTimeout(ctx, 5*time.Second)
-		if count, err := catalogService.ResetRunningSemanticIndexJobs(resetCtx); err == nil && count > 0 {
-			log.Printf("timich-agent semantic hnsw publish reset running jobs count=%d", count)
-		}
-		resetCancel()
-	}
 	a.semanticBackfillWG.Add(1)
 	go func() { defer release(); defer cancel(); a.runBackgroundWorkerSchedulerLoop(ctx, wake) }()
-	log.Printf("timich-agent background worker scheduler started workers=%d idle_interval=%s", a.effectiveHeavyTaskWorkers(), a.backgroundWorkerIdleInterval())
 	return true
 }
 
 func (a *AgentRuntime) syncBackgroundWorkerScheduler() {
 	if a.backgroundWorkerSchedulerConfigured() {
-		if !a.StartBackgroundWorkerScheduler() {
+		if !a.startConfiguredBackgroundWorkerScheduler() {
 			a.wakeBackgroundWorkerScheduler()
 		}
 	} else {
@@ -140,6 +134,11 @@ func (a *AgentRuntime) backgroundWorkerSchedulerConfigured() bool {
 	if catalogService == nil {
 		return false
 	}
+	// An indexed-only Agent can have an index assignment as its sole
+	// reason to keep the scheduler (and the assignment's context) alive.
+	if catalogService.PendingCompactIndexMigration() || a.backgroundWorkerPhaseActive("search_index") {
+		return true
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), localWorkerCountTimeout)
 	defer cancel()
 	pending, err := catalogService.PendingSemanticIndexJobs(ctx)
@@ -148,6 +147,13 @@ func (a *AgentRuntime) backgroundWorkerSchedulerConfigured() bool {
 
 func (a *AgentRuntime) backgroundWorkerIdleInterval() time.Duration {
 	interval := schedulerWorkStateStaleAfter
+	if retry := a.catalogService().CompactIndexMigrationRetryAt(); !retry.IsZero() && a.effectiveHeavyTaskWorkers() > 0 {
+		delay := time.Until(retry)
+		if delay <= 0 {
+			delay = localMetadataBatchInterval
+		}
+		interval = min(interval, delay)
+	}
 	if _, ok := a.localDatasourceScanSchedule(); ok {
 		a.schedulerWorkStateMu.Lock()
 		state := a.schedulerWorkState
@@ -200,17 +206,37 @@ func (a *AgentRuntime) backgroundWorkerIdleInterval() time.Duration {
 	return interval
 }
 
-func (a *AgentRuntime) runBackgroundWorkerSchedulerLoop(ctx context.Context, wake <-chan struct{}) {
-	defer func() {
-		a.semanticBackfillMu.Lock()
-		if a.backgroundWorkerWake == wake {
-			a.semanticBackfillCancel = nil
-			a.backgroundWorkerWake = nil
-		}
+func (a *AgentRuntime) finishBackgroundWorkerScheduler(ctx context.Context, wake <-chan struct{}) {
+	a.semanticBackfillMu.Lock()
+	if a.backgroundWorkerWake != wake {
 		a.semanticBackfillMu.Unlock()
-		a.semanticBackfillWG.Done()
-	}()
+		return
+	}
+	a.semanticBackfillCancel = nil
+	a.backgroundWorkerWake = nil
+	a.semanticBackfillMu.Unlock()
 
+	// A search can request repair after the last idle check and wake the
+	// retiring scheduler. Once detached, either we or that search can start its replacement.
+	if ctx.Err() == nil {
+		a.schedulePendingCompactMigration(a.catalogService())
+	}
+}
+
+func (a *AgentRuntime) runBackgroundWorkerSchedulerLoop(ctx context.Context, wake <-chan struct{}) {
+	defer a.semanticBackfillWG.Done()
+	defer a.finishBackgroundWorkerScheduler(ctx, wake)
+
+	// Reset jobs before assigning work. A busy catalog writer must never hold
+	// the foreground search that woke this scheduler.
+	if catalogService := a.catalogService(); catalogService != nil {
+		resetCtx, resetCancel := context.WithTimeout(ctx, 5*time.Second)
+		if count, err := catalogService.ResetRunningSemanticIndexJobs(resetCtx); err == nil && count > 0 {
+			log.Printf("timich-agent semantic hnsw publish reset running jobs count=%d", count)
+		}
+		resetCancel()
+	}
+	log.Printf("timich-agent background worker scheduler started workers=%d idle_interval=%s", a.effectiveHeavyTaskWorkers(), a.backgroundWorkerIdleInterval())
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	resetTimer := func(delay time.Duration) {
@@ -254,10 +280,7 @@ func (a *AgentRuntime) runNextBackgroundWorkerTask(ctx context.Context) bool {
 		return false
 	}
 	a.schedulerWorkStateAssign(assignment.phase, assignment.planned)
-	if assignment.phase == "embeddings" || assignment.phase == "search_index" || assignment.phase == "content_verification" {
-		return a.runForegroundCancelableBackgroundAssignment(ctx, assignment.run)
-	}
-	return assignment.run(ctx)
+	return a.runBackgroundWorkerAssignment(ctx, assignment)
 }
 
 func (a *AgentRuntime) startBackgroundWorkerAssignments(ctx context.Context) int {
@@ -317,12 +340,24 @@ func (a *AgentRuntime) nextBackgroundWorkerAssignment(ctx context.Context, avail
 	}
 	if semanticIngestionReady && !semanticActive && !semanticPublishDeferred && state.SemanticPriorityPublishReady {
 		return backgroundWorkerAssignment{
-			phase:   "search_index",
-			workers: 1,
+			phase:              "search_index",
+			workers:            1,
+			cancelOnForeground: true,
 			run: func(ctx context.Context) bool {
 				return a.runPrioritySemanticIndexPublish(ctx, singleWorkerSchedule)
 			},
 		}, true
+	}
+	if semanticIngestionReady && !semanticActive && a.effectiveHeavyTaskWorkers() > 0 {
+		if service := a.catalogService(); service.CompactIndexMigrationReady() {
+			return backgroundWorkerAssignment{
+				phase:   "search_index",
+				workers: 1,
+				run: func(ctx context.Context) bool {
+					return service.MigrateCompactIndexes(ctx, a.foregroundCatalog.waitUntilIdle)
+				},
+			}, true
+		}
 	}
 	mixedState := state
 	if metadataDeferred {
@@ -337,9 +372,10 @@ func (a *AgentRuntime) nextBackgroundWorkerAssignment(ctx context.Context, avail
 	if semanticIngestionReady && !semanticActive && semanticScheduled && !semanticEmbeddingDeferred && state.SemanticEmbeddingReady {
 		batchSize := max(state.SemanticEmbeddingBatchSize, 0)
 		return backgroundWorkerAssignment{
-			phase:   "embeddings",
-			workers: 1,
-			planned: batchSize,
+			phase:              "embeddings",
+			workers:            1,
+			planned:            batchSize,
+			cancelOnForeground: true,
 			run: func(ctx context.Context) bool {
 				processed := a.runScheduledSemanticIndexing(ctx, singleWorkerSchedule)
 				if processed && singleWorkerSchedule.Interval > 0 {
@@ -352,8 +388,9 @@ func (a *AgentRuntime) nextBackgroundWorkerAssignment(ctx context.Context, avail
 	}
 	if semanticIngestionReady && !semanticActive && !semanticPublishDeferred && state.SemanticPublishReady {
 		return backgroundWorkerAssignment{
-			phase:   "search_index",
-			workers: 1,
+			phase:              "search_index",
+			workers:            1,
+			cancelOnForeground: true,
 			run: func(ctx context.Context) bool {
 				return a.runScheduledSemanticIndexPublish(ctx, singleWorkerSchedule)
 			},
@@ -367,9 +404,10 @@ func (a *AgentRuntime) nextBackgroundWorkerAssignment(ctx context.Context, avail
 	// one Location total so priorities are decided again before another source.
 	if !contentVerificationDeferred && state.ContentVerificationReady && state.MetadataSettling == 0 {
 		return backgroundWorkerAssignment{
-			phase:   "content_verification",
-			workers: 1,
-			planned: 1,
+			phase:              "content_verification",
+			workers:            1,
+			planned:            1,
+			cancelOnForeground: true,
 			run: func(ctx context.Context) bool {
 				return a.runScheduledLocalContentVerification(ctx)
 			},
@@ -418,9 +456,10 @@ func (a *AgentRuntime) mixedBackgroundWorkerAssignment(availableWorkers int, sem
 	case "embeddings":
 		batchSize := min(embeddingBatchSize, max(embeddingQueued, 0))
 		return backgroundWorkerAssignment{
-			phase:   phase,
-			workers: 1,
-			planned: batchSize,
+			phase:              phase,
+			workers:            1,
+			planned:            batchSize,
+			cancelOnForeground: true,
 			run: func(ctx context.Context) bool {
 				processed := a.runMixedSemanticIndexing(ctx, schedule)
 				if processed && schedule.Interval > 0 {
@@ -563,11 +602,7 @@ func (a *AgentRuntime) launchBackgroundWorkerAssignment(ctx context.Context, ass
 		defer release()
 		defer a.semanticBackfillWG.Done()
 		defer a.finishBackgroundWorkerAssignment(task.phase, task.workers)
-		if task.phase == "embeddings" || task.phase == "search_index" || task.phase == "content_verification" {
-			_ = a.runForegroundCancelableBackgroundAssignment(ctx, task.run)
-		} else {
-			_ = task.run(ctx)
-		}
+		a.runBackgroundWorkerAssignment(ctx, task)
 		if ctx.Err() != nil {
 			a.recoverCanceledLocalBackgroundWorkerAssignment(task.phase)
 		}

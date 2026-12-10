@@ -96,6 +96,7 @@ navigation does not cancel the download/checksum/install work.
 - `POST http://AGENT_LAN_HOST:8082/v1/session/refresh`
 - `POST http://AGENT_LAN_HOST:8082/v1/assets/search`
 - `GET http://AGENT_LAN_HOST:8082/v1/assets/search/capabilities`
+- `POST http://AGENT_LAN_HOST:8082/v1/assets/search/prepare`
 - `GET http://AGENT_LAN_HOST:8082/v1/uploads/me`
 - `POST http://AGENT_LAN_HOST:8082/v1/uploads/sessions`
 - `GET http://AGENT_LAN_HOST:8082/v1/uploads/sessions/{uploadID}`
@@ -105,6 +106,11 @@ navigation does not cancel the download/checksum/install work.
 - `GET http://AGENT_LAN_HOST:8082/v1/assets/{assetID}/preview`
 - `GET http://AGENT_LAN_HOST:8082/v1/assets/{assetID}/detail_preview`
 - `GET http://AGENT_LAN_HOST:8082/v1/assets/{assetID}/original`
+
+A search client can send an authenticated, empty `POST /v1/assets/search/prepare`
+to start loading the text model and index. The Agent acknowledges the request with
+HTTP 202. Browsing and searching can continue while preparation runs. On Reach,
+this operation requires full browsing access.
 
 A client can make a refresh safe to retry by sending `X-Timich-Refresh-Key`
 with its first request and every retry on LAN or Reach. Use 32 secret bytes

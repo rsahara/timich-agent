@@ -25,12 +25,16 @@ type catalogSemanticCandidateTraversal interface {
 
 type catalogSemanticSourceTraversal struct {
 	traversal catalogSemanticCandidateTraversal
+	query     []float32
 	sourceKey string
 	reader    *semanticBinaryIndexReader
 	visits    int
 }
 
 type catalogSemanticTraversalStats struct {
+	CompactScanElapsed        time.Duration
+	MetadataDiscoveryElapsed  time.Duration
+	MetadataDiscoveryTimedOut bool
 	CandidateVisits           int
 	MetadataCandidates        int
 	MetadataPromotionElapsed  time.Duration
@@ -76,8 +80,13 @@ func (s *Service) searchCatalogSemanticAssets(ctx context.Context, normalized no
 	if normalized.Request.Collection.Query != nil {
 		query = normalized.Request.Collection.Query.Text
 	}
+	embeddingStarted := time.Now()
 	queryVector, err := profile.EmbedText(ctx, query)
+	embeddingElapsed := time.Since(embeddingStarted)
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, ErrSemanticRuntimeUnavailable) {
+			return s.searchCatalogWithoutUsableSemanticIndex(ctx, normalized, CatalogSemanticStatus{Status: semanticBackfillStatusUnavailable}, profile)
+		}
 		return AssetSearchPage{}, fmt.Errorf("embed catalog query: %w", err)
 	}
 	directIndexStatus := true
@@ -115,10 +124,11 @@ func (s *Service) searchCatalogSemanticAssets(ctx context.Context, normalized no
 		}
 		traversals = append(traversals, catalogSemanticSourceTraversal{
 			traversal: session,
+			query:     queryVector,
 			sourceKey: sourceKey,
 			reader:    session.reader,
 		})
-		if session.reader != nil && session.traversal != nil {
+		if session.reader != nil && !session.Done() {
 			usableIndexSeen = true
 		}
 		if directIndexStatus {
@@ -158,36 +168,61 @@ func (s *Service) searchCatalogSemanticAssets(ctx context.Context, normalized no
 	metadataTimedOut := false
 	if catalogSemanticAutoMetadataRequested(normalized) {
 		metadataPromotionBudget = catalogSemanticMetadataPromotionBudget
-		metadataStarted := time.Now()
-		metadataCandidates, metadataTimedOut, err = catalogSemanticMetadataCandidatesWithinBudget(
+	}
+	var resolvedPage catalogSemanticResolvedPage
+	var traversalStats catalogSemanticTraversalStats
+	var traversalStarted time.Time
+	for {
+		ranked := binaryRankingAvailable(traversals, false)
+		if metadataPromotionBudget > 0 && !ranked {
+			metadataStarted := time.Now()
+			metadataCandidates, metadataTimedOut, err = catalogSemanticMetadataCandidatesWithinBudget(
+				ctx,
+				catalogSemanticMetadataCandidateBudget,
+				func(metadataCtx context.Context) ([]semanticScoredAsset, error) {
+					return s.catalogSemanticMetadataCandidates(metadataCtx, normalized, queryVector, traversals)
+				},
+			)
+			metadataCandidateElapsed = time.Since(metadataStarted)
+			if err != nil {
+				return AssetSearchPage{}, err
+			}
+			if metadataTimedOut {
+				log.Printf(
+					"timich-agent catalog semantic metadata candidates status skipped reason=budget_exhausted elapsed=%s",
+					metadataCandidateElapsed.Round(time.Millisecond),
+				)
+			}
+		}
+		traversalStarted = time.Now()
+		resolvedPage, traversalStats, err = s.resolveCatalogSemanticTraversalPage(
 			ctx,
-			catalogSemanticMetadataCandidateBudget,
-			func(metadataCtx context.Context) ([]semanticScoredAsset, error) {
-				return s.catalogSemanticMetadataCandidates(metadataCtx, normalized, queryVector, traversals)
-			},
+			normalized,
+			traversals,
+			metadataCandidates,
+			metadataPromotionBudget,
+			options.IncludeSemanticScores,
 		)
-		metadataCandidateElapsed = time.Since(metadataStarted)
-		if err != nil {
+		if err == nil {
+			if binaryRankingAvailable(traversals, true) {
+				statusMode = "compact SQ8"
+			} else if ranked {
+				statusMode = "binary FP32"
+			}
+			break
+		}
+		var readErr *compactIndexReadError
+		if !ranked || ctx.Err() != nil || !errors.As(err, &readErr) {
 			return AssetSearchPage{}, err
 		}
-		if metadataTimedOut {
-			log.Printf(
-				"timich-agent catalog semantic metadata candidates status skipped reason=budget_exhausted elapsed=%s",
-				metadataCandidateElapsed.Round(time.Millisecond),
-			)
-		}
-	}
-	traversalStarted := time.Now()
-	resolvedPage, traversalStats, err := s.resolveCatalogSemanticTraversalPage(
-		ctx,
-		normalized,
-		traversals,
-		metadataCandidates,
-		metadataPromotionBudget,
-		options.IncludeSemanticScores,
-	)
-	if err != nil {
-		return AssetSearchPage{}, err
+		// Only a derived-file I/O failure retries the page. The original vectors,
+		// the current filters and the embedding provide the same ranking without a sidecar.
+		file := readErr.reader.compact
+		s.catalog.forgetSemanticBinaryIntegrity(file.Name())
+		file.Close()
+		readErr.reader.compact = nil
+		s.catalog.requestCompactMigration()
+		log.Printf("timich-agent compact semantic index read failed; retrying with original FP32 vectors: %v", readErr.err)
 	}
 	if traversalStats.MetadataPromotionTimedOut {
 		metadataTimedOut = true
@@ -196,15 +231,16 @@ func (s *Service) searchCatalogSemanticAssets(ctx context.Context, normalized no
 			traversalStats.MetadataPromotionElapsed.Round(time.Millisecond),
 		)
 	}
+	metadataCandidateElapsed += traversalStats.MetadataDiscoveryElapsed
+	metadataTimedOut = metadataTimedOut || traversalStats.MetadataDiscoveryTimedOut
 	metadataElapsed := metadataCandidateElapsed + traversalStats.MetadataPromotionElapsed
-	traversalElapsed := time.Since(traversalStarted) - traversalStats.MetadataPromotionElapsed
+	traversalElapsed := time.Since(traversalStarted) - traversalStats.MetadataPromotionElapsed - traversalStats.MetadataDiscoveryElapsed
 	if traversalElapsed < 0 {
 		traversalElapsed = 0
 	}
-	candidateSeen := traversalStats.CandidateVisits > 0 || traversalStats.MetadataCandidates > 0
 	semantic = finalizeCatalogSemanticDirectStatus(semantic, directStatusSeen, directStatusAllReady, profile)
 	log.Printf(
-		"timich-agent catalog semantic search %s status completed model=%s vector_space=%s status=%s completed=%d indexed=%d metadata_candidates=%d metadata_timed_out=%t visits=%d rounds=%d metadata_candidate_elapsed=%s metadata_promotion_elapsed=%s metadata_elapsed=%s traversal_elapsed=%s elapsed=%s",
+		"timich-agent catalog semantic search %s status completed model=%s vector_space=%s status=%s completed=%d indexed=%d metadata_candidates=%d metadata_timed_out=%t visits=%d rounds=%d metadata_candidate_elapsed=%s metadata_promotion_elapsed=%s metadata_elapsed=%s traversal_elapsed=%s compact_scan_elapsed=%s embedding_elapsed=%s elapsed=%s",
 		statusMode,
 		profile.ModelID(),
 		profile.VectorSpaceID(),
@@ -219,7 +255,9 @@ func (s *Service) searchCatalogSemanticAssets(ctx context.Context, normalized no
 		traversalStats.MetadataPromotionElapsed.Round(time.Millisecond),
 		metadataElapsed.Round(time.Millisecond),
 		traversalElapsed.Round(time.Millisecond),
-		time.Since(directStatusStarted).Round(time.Millisecond),
+		traversalStats.CompactScanElapsed.Round(time.Millisecond),
+		embeddingElapsed.Round(time.Millisecond),
+		time.Since(embeddingStarted).Round(time.Millisecond),
 	)
 	log.Printf(
 		"timich-agent catalog semantic search result resolution projection=%s candidates=%d results=%d has_more=%t",
@@ -228,19 +266,6 @@ func (s *Service) searchCatalogSemanticAssets(ctx context.Context, normalized no
 		resolvedPage.Total,
 		resolvedPage.HasMore,
 	)
-
-	if !candidateSeen {
-		resolved := normalized.Resolved
-		resolved.Semantic = semanticResolution(semantic, true, profile)
-		return AssetSearchPage{
-			CollectionKey: normalized.CollectionKey,
-			Page:          normalized.Request.Page,
-			Items:         []Asset{},
-			Total:         0,
-			TotalAccuracy: TotalAccuracyEstimated,
-			Resolved:      resolved,
-		}, nil
-	}
 
 	var nextPageIndex *int
 	if resolvedPage.HasMore {
@@ -350,6 +375,9 @@ func (s *Service) resolveCatalogSemanticTraversalPage(
 		if !accumulator.NeedsMore() {
 			return accumulator.Page(), stats, nil
 		}
+	}
+	if binaryRankingAvailable(traversals, false) {
+		return s.resolveCompactPage(ctx, accumulator, traversals, metadataPromotionBudget, stats)
 	}
 	ranked := make([]semanticScoredAsset, 0, len(traversals)*semanticSearchVisitBudget)
 	for {
@@ -627,18 +655,20 @@ func baseCatalogSemanticStatus(profile semanticEmbeddingProfile) CatalogSemantic
 }
 
 func sortSemanticScoredAssets(scored []semanticScoredAsset) {
-	sort.Slice(scored, func(i, j int) bool {
-		if scored[i].Similarity == scored[j].Similarity {
-			if scored[i].Asset.CapturedAt.Equal(scored[j].Asset.CapturedAt) {
-				if scored[i].Asset.SourceKey == scored[j].Asset.SourceKey {
-					return scored[i].Asset.ID < scored[j].Asset.ID
-				}
-				return scored[i].Asset.SourceKey < scored[j].Asset.SourceKey
-			}
-			return scored[i].Asset.CapturedAt.After(scored[j].Asset.CapturedAt)
-		}
-		return scored[i].Similarity > scored[j].Similarity
-	})
+	sort.Slice(scored, func(i, j int) bool { return semanticScoredAssetBefore(scored[i], scored[j]) })
+}
+
+func semanticScoredAssetBefore(a, b semanticScoredAsset) bool {
+	if a.Similarity != b.Similarity {
+		return a.Similarity > b.Similarity
+	}
+	if !a.Asset.CapturedAt.Equal(b.Asset.CapturedAt) {
+		return a.Asset.CapturedAt.After(b.Asset.CapturedAt)
+	}
+	if a.Asset.SourceKey != b.Asset.SourceKey {
+		return a.Asset.SourceKey < b.Asset.SourceKey
+	}
+	return a.Asset.ID < b.Asset.ID
 }
 
 func (s *Service) catalogSemanticMetadataMatchKeys(ctx context.Context, normalized normalizedAssetSearch, scored []semanticScoredAsset) (map[string]struct{}, error) {
@@ -766,7 +796,7 @@ func (s *Service) catalogSemanticMetadataCandidates(
 			continue
 		}
 		header := traversal.reader.header
-		refs, err := s.catalogSemanticMetadataCandidateRefs(ctx, normalized, query, header)
+		refs, err := catalogSemanticMetadataCandidateRefs(ctx, s.catalog.queryDB(), normalized, query, header)
 		if err != nil {
 			return nil, err
 		}
@@ -796,8 +826,9 @@ func (s *Service) catalogSemanticMetadataCandidates(
 	return scored, nil
 }
 
-func (s *Service) catalogSemanticMetadataCandidateRefs(
+func catalogSemanticMetadataCandidateRefs(
 	ctx context.Context,
+	db catalogRowsQueryer,
 	normalized normalizedAssetSearch,
 	query string,
 	header semanticBinaryIndexHeader,
@@ -806,7 +837,7 @@ func (s *Service) catalogSemanticMetadataCandidateRefs(
 		return nil, nil
 	}
 	if header.SourceKey == canonicalSemanticCorpusSourceKey {
-		return s.catalogSemanticCanonicalMetadataCandidateRefs(ctx, normalized, query, header)
+		return catalogSemanticCanonicalMetadataCandidateRefs(ctx, db, normalized, query, header)
 	}
 	textWhere, textFilterArgs := catalogSemanticMetadataFilterWhere(normalized, "fa")
 	favoriteWhere, favoriteFilterArgs := catalogSemanticMetadataFilterWhere(normalized, "fav")
@@ -829,7 +860,7 @@ func (s *Service) catalogSemanticMetadataCandidateRefs(
 		semanticSearchVisitBudget,
 	)
 	args = append(args, semanticSearchVisitBudget)
-	rows, err := s.catalog.queryDB().QueryContext(ctx, `WITH
+	rows, err := db.QueryContext(ctx, `WITH
 		text_rows(asset_id, ordinal) AS (
 			SELECT fa.upstream_asset_id, tm.ordinal
 			FROM catalog_assets_metadata_fts
@@ -874,8 +905,9 @@ func (s *Service) catalogSemanticMetadataCandidateRefs(
 	return scanCatalogSemanticMetadataCandidateRefs(rows)
 }
 
-func (s *Service) catalogSemanticCanonicalMetadataCandidateRefs(
+func catalogSemanticCanonicalMetadataCandidateRefs(
 	ctx context.Context,
+	db catalogRowsQueryer,
 	normalized normalizedAssetSearch,
 	query string,
 	header semanticBinaryIndexHeader,
@@ -901,7 +933,7 @@ func (s *Service) catalogSemanticCanonicalMetadataCandidateRefs(
 		semanticSearchVisitBudget,
 		semanticSearchVisitBudget,
 	)
-	rows, err := s.catalog.queryDB().QueryContext(ctx, `WITH
+	rows, err := db.QueryContext(ctx, `WITH
 		text_rows(asset_id, ordinal) AS (
 			SELECT c.canonical_asset_id, tm.ordinal
 			FROM catalog_canonical_metadata_fts

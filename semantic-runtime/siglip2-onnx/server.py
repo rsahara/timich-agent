@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -13,6 +14,8 @@ import math
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -103,6 +106,55 @@ def identity_response(layout: dict[str, Any], loaded: bool = True, can_embed: bo
     }
 
 
+class IdleModelSession:
+    idle_seconds = 120
+
+    def __init__(self, model: Path, provider: str) -> None:
+        self.model = model
+        self.providers = providers_from_name(provider)
+        self.lock = threading.Lock()
+        self.session = None
+        self.active = 0
+        self.last_use = 0.0
+        self.retry_after = 0.0
+
+    def available(self) -> bool:
+        # A cold or expired session is usable. A failed model load backs off
+        # briefly so the Agent can select another installed profile.
+        return time.monotonic() >= self.retry_after
+
+    @contextmanager
+    def acquire(self):
+        with self.lock:
+            if self.session is None:
+                if not self.available():
+                    raise RuntimeError("model load is in retry backoff")
+                try:
+                    self.session = ort.InferenceSession(str(self.model), sess_options=session_options(), providers=self.providers)
+                except Exception:
+                    self.retry_after = time.monotonic() + 30
+                    raise
+            session = self.session
+            self.active += 1
+        try:
+            yield session
+        finally:
+            with self.lock:
+                self.active -= 1
+                self.last_use = time.monotonic()
+
+    def expire(self, now: float) -> None:
+        # The HTTP accept loop must stay responsive while another request is
+        # loading a model. In-flight calls hold a lease until inference ends.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.active == 0 and now - self.last_use >= self.idle_seconds:
+                self.session = None
+        finally:
+            self.lock.release()
+
+
 class SigLIP2ONNXRuntime:
     def __init__(self, runtime_layout: Path, text_provider: str, image_provider: str, text_template: str) -> None:
         self.runtime_layout = runtime_layout
@@ -119,24 +171,20 @@ class SigLIP2ONNXRuntime:
         print(f"loading SigLIP 2 processor: {processor_path}", file=sys.stderr, flush=True)
         self.processor = AutoProcessor.from_pretrained(str(processor_path))
 
-        text_providers = providers_from_name(text_provider)
-        image_providers = providers_from_name(image_provider)
-        print(f"loading SigLIP 2 text ONNX: {text_model} providers={text_providers}", file=sys.stderr, flush=True)
-        self.text_session = ort.InferenceSession(str(text_model), sess_options=session_options(), providers=text_providers)
-        print(f"text ONNX providers: {self.text_session.get_providers()}", file=sys.stderr, flush=True)
-        print(f"loading SigLIP 2 image ONNX: {image_model} providers={image_providers}", file=sys.stderr, flush=True)
-        self.image_session = ort.InferenceSession(str(image_model), sess_options=session_options(), providers=image_providers)
-        print(f"image ONNX providers: {self.image_session.get_providers()}", file=sys.stderr, flush=True)
+        self.text_session = IdleModelSession(text_model, text_provider)
+        self.image_session = IdleModelSession(image_model, image_provider)
 
     def inspect(self) -> dict[str, Any]:
-        return identity_response(self.layout)
+        ready = self.text_session.available() and self.image_session.available()
+        return identity_response(self.layout, loaded=ready, can_embed=ready)
 
     def embed_text(self, text: str) -> list[float]:
         if self.text_template:
             text = self.text_template.replace("{query}", text)
         inputs = self.processor(text=[text], padding="max_length", max_length=64, truncation=True, return_tensors="np")
         input_ids = np.asarray(inputs["input_ids"], dtype=np.int64)
-        embedding = self.text_session.run(None, {"input_ids": input_ids})[0]
+        with self.text_session.acquire() as session:
+            embedding = session.run(None, {"input_ids": input_ids})[0]
         vector = normalize(embedding)
         if len(vector) != self.expected_dim:
             raise ValueError(f"text embedding dimension {len(vector)} does not match {self.expected_dim}")
@@ -153,7 +201,8 @@ class SigLIP2ONNXRuntime:
         # inference can mistake the height for the RGB channel axis.
         inputs = self.processor(images=[image], input_data_format="channels_last", return_tensors="np")
         pixel_values = np.asarray(inputs["pixel_values"], dtype=np.float32)
-        embedding = self.image_session.run(None, {"pixel_values": pixel_values})[0]
+        with self.image_session.acquire() as session:
+            embedding = session.run(None, {"pixel_values": pixel_values})[0]
         vector = normalize(embedding)
         if len(vector) != self.expected_dim:
             raise ValueError(f"image embedding dimension {len(vector)} does not match {self.expected_dim}")
@@ -172,6 +221,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             payload = self.read_json()
+            if self.path == "/prepare-text":
+                with self.server.runtime.text_session.acquire():
+                    pass
+                self.write_json({"status": "ready"})
+                return
             if self.path == "/inspect":
                 self.write_json(self.server.runtime.inspect())
                 return
@@ -224,6 +278,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class RuntimeHTTPServer(ThreadingHTTPServer):
+    def service_actions(self) -> None:
+        now = time.monotonic()
+        self.runtime.text_session.expire(now)
+        self.runtime.image_session.expire(now)
+
     def __init__(self, address: tuple[str, int], runtime: SigLIP2ONNXRuntime) -> None:
         super().__init__(address, Handler)
         self.runtime = runtime

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,8 +89,9 @@ type Asset struct {
 
 // AssetSearchRequest describes a page from a browsable Timich asset collection.
 type AssetSearchRequest struct {
-	Collection AssetCollectionRequest `json:"collection"`
-	Page       AssetSearchPageRequest `json:"page"`
+	Collection     AssetCollectionRequest `json:"collection"`
+	Page           AssetSearchPageRequest `json:"page"`
+	SkipExactTotal bool                   `json:"skipExactTotal,omitempty"`
 }
 
 type AssetCollectionRequest struct {
@@ -505,6 +507,10 @@ func NewServiceWithOptions(datasources []config.DatasourceConfig, options Servic
 			return nil, fmt.Errorf("prepare mixed gallery projection: %w", err)
 		}
 		service.catalog = catalogStore
+		catalogStore.compactMigration.checkWrites = options.StateWriteCheck
+		if _, err := os.Stat(filepath.Join(catalogStore.root, semanticBinaryIndexDirName)); !errors.Is(err, os.ErrNotExist) {
+			catalogStore.requestCompactMigration()
+		}
 	}
 	return service, nil
 }
@@ -2565,7 +2571,7 @@ func normalizeAssetType(value string) string {
 }
 
 // SearchCapabilities returns the search features supported by the active datasource.
-func (s *Service) SearchCapabilities() AssetSearchCapabilities {
+func (s *Service) SearchCapabilities(ctx context.Context) AssetSearchCapabilities {
 	queryModes := []string{}
 	sorts := []AssetSearchSortCapability{
 		{Field: SortFieldCapturedAt, Directions: []string{SortDirectionDesc}},
@@ -2591,7 +2597,6 @@ func (s *Service) SearchCapabilities() AssetSearchCapabilities {
 		}
 	}
 	if s.catalogStoreEnabled() {
-		ctx := context.Background()
 		profile := s.semanticSearchProfile(ctx, AssetSearchOptions{})
 		queryModes = []string{QueryModeAuto, QueryModeSemantic, QueryModeFilename}
 		sorts = append(sorts, AssetSearchSortCapability{

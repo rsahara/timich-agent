@@ -128,6 +128,8 @@ func (s *CatalogStore) removeSemanticBinaryIndexCorpus(ctx context.Context, sour
 	if s == nil || profile == nil {
 		return nil
 	}
+	s.compactPublishMu.Lock()
+	defer s.compactPublishMu.Unlock()
 	root := filepath.Join(s.root, semanticBinaryIndexDirName)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -147,7 +149,7 @@ func (s *CatalogStore) removeSemanticBinaryIndexCorpus(ctx context.Context, sour
 			continue
 		}
 		if name != base+".active.json" && name != base+".tidx" &&
-			!strings.HasSuffix(name, ".tidx") &&
+			!strings.HasSuffix(semanticIndexParentName(name), ".tidx") &&
 			!strings.Contains(name, ".build.db") {
 			continue
 		}

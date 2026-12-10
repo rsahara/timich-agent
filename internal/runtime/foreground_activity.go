@@ -177,21 +177,19 @@ func (a *AgentRuntime) foregroundMediaResponse(response *catalog.UpstreamMediaRe
 	return response, nil
 }
 
-// runForegroundCancelableBackgroundAssignment admits long semantic work only
-// in a foreground-quiet window. Gallery/search/media activity cancels the
-// child context; semantic mutations are transactional or resumable, and the
-// work-state repair is marked dirty so the next quiet scheduler pass observes
-// any progress committed before cancellation.
-func (a *AgentRuntime) runForegroundCancelableBackgroundAssignment(ctx context.Context, run func(context.Context) bool) bool {
-	if a == nil || run == nil {
+func (a *AgentRuntime) runBackgroundWorkerAssignment(ctx context.Context, task backgroundWorkerAssignment) bool {
+	if a == nil || task.run == nil {
 		return false
+	}
+	if !task.cancelOnForeground {
+		return task.run(ctx)
 	}
 	backgroundCtx, release, err := a.foregroundCatalog.beginCancelableBackground(ctx)
 	if err != nil {
 		return false
 	}
 	defer release()
-	completed := run(backgroundCtx)
+	completed := task.run(backgroundCtx)
 	if backgroundCtx.Err() != nil && ctx.Err() == nil {
 		a.schedulerWorkStateMarkDirty()
 	}

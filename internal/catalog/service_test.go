@@ -683,7 +683,7 @@ func TestImmichMirrorSyncUsesLatestLimitAndSearchesSQLite(t *testing.T) {
 	if result.FetchedCount != 2 || result.ActiveCount != 2 || result.OutOfScopeCount != 0 {
 		t.Fatalf("sync result counts = fetched:%d active:%d outOfScope:%d", result.FetchedCount, result.ActiveCount, result.OutOfScopeCount)
 	}
-	capabilities := service.SearchCapabilities()
+	capabilities := service.SearchCapabilities(t.Context())
 	if fmt.Sprint(capabilities.QueryModes) != fmt.Sprint([]string{QueryModeAuto, QueryModeSemantic, QueryModeFilename}) {
 		t.Fatalf("mirror query modes = %#v", capabilities.QueryModes)
 	}
@@ -2118,7 +2118,7 @@ func TestCatalogSemanticMetadataCandidateDiscoveryIsBoundedBeforeVectorReads(t *
 		if err != nil {
 			t.Fatalf("normalizeAssetSearchRequest(%q) error = %v", query, err)
 		}
-		refs, err := service.catalogSemanticMetadataCandidateRefs(ctx, normalized, query, header)
+		refs, err := catalogSemanticMetadataCandidateRefs(ctx, service.catalog.queryDB(), normalized, query, header)
 		if err != nil {
 			t.Fatalf("catalogSemanticMetadataCandidateRefs(%q) error = %v", query, err)
 		}
@@ -2144,7 +2144,7 @@ func TestCatalogSemanticMetadataCandidateDiscoveryIsBoundedBeforeVectorReads(t *
 		if err != nil {
 			t.Fatalf("normalize filtered metadata request %q: %v", query, err)
 		}
-		refs, err := service.catalogSemanticMetadataCandidateRefs(ctx, filtered, query, header)
+		refs, err := catalogSemanticMetadataCandidateRefs(ctx, service.catalog.queryDB(), filtered, query, header)
 		if err != nil {
 			t.Fatalf("catalogSemanticMetadataCandidateRefs(filtered %q) error = %v", query, err)
 		}
@@ -2164,7 +2164,7 @@ func TestCatalogSemanticMetadataCandidateDiscoveryIsBoundedBeforeVectorReads(t *
 		if err != nil {
 			t.Fatalf("normalize short metadata request %q: %v", query, err)
 		}
-		refs, err := service.catalogSemanticMetadataCandidateRefs(ctx, short, query, header)
+		refs, err := catalogSemanticMetadataCandidateRefs(ctx, service.catalog.queryDB(), short, query, header)
 		if err != nil {
 			t.Fatalf("catalogSemanticMetadataCandidateRefs(%q) error = %v", query, err)
 		}
@@ -3126,7 +3126,7 @@ func TestImmichDatasourceUsesCatalogWithoutIndexingConfiguration(t *testing.T) {
 	if _, err := service.SyncDatasourceMirror(context.Background(), sourceKey, MirrorSyncModeFull); err != nil {
 		t.Fatalf("SyncDatasourceMirror() error = %v", err)
 	}
-	capabilities := service.SearchCapabilities()
+	capabilities := service.SearchCapabilities(t.Context())
 	if fmt.Sprint(capabilities.QueryModes) != fmt.Sprint([]string{QueryModeAuto, QueryModeSemantic, QueryModeFilename}) ||
 		capabilities.Semantic == nil {
 		t.Fatalf("always-indexed Immich capabilities = %#v, want catalog semantic capabilities", capabilities)
@@ -5292,7 +5292,8 @@ func TestGarbageCollectSemanticModelCorporaRemovesRetiredDerivedState(t *testing
 		t.Fatalf("MkdirAll(index root) error = %v", err)
 	}
 	base := service.catalog.semanticBinaryIndexBaseName(sourceKey, profile)
-	for _, name := range []string{base + ".active.json", base + ".g1.tidx", base + ".g2.build.db"} {
+	retiredFiles := []string{base + ".active.json", base + ".g1.tidx", base + ".g1.tidx.sq8", base + ".g1.tidx.sq8.partial.tmp", base + ".g2.build.db"}
+	for _, name := range retiredFiles {
 		if err := os.WriteFile(filepath.Join(indexRoot, name), []byte("retired"), 0o600); err != nil {
 			t.Fatalf("WriteFile(%s) error = %v", name, err)
 		}
@@ -5317,7 +5318,7 @@ func TestGarbageCollectSemanticModelCorporaRemovesRetiredDerivedState(t *testing
 	if _, err := os.Stat(filepath.Join(payloadRoot, "retired.bin")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("payload stat error = %v, want not exist", err)
 	}
-	for _, name := range []string{base + ".active.json", base + ".g1.tidx", base + ".g2.build.db"} {
+	for _, name := range retiredFiles {
 		if _, err := os.Stat(filepath.Join(indexRoot, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("semantic index artifact %s stat error = %v, want not exist", name, err)
 		}
@@ -5768,7 +5769,7 @@ func TestCatalogSemanticAutoSearchFallsBackToFilenameOnlyForMetadataEligibleQuer
 		t.Fatalf("ReplaceFull() error = %v", err)
 	}
 
-	capabilities := service.SearchCapabilities()
+	capabilities := service.SearchCapabilities(t.Context())
 	if capabilities.Semantic == nil || capabilities.Semantic.Status != "missing" || capabilities.Semantic.MessageCode != semanticMessageIndexMissing {
 		t.Fatalf("missing semantic capabilities = %#v", capabilities.Semantic)
 	}

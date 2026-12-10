@@ -84,9 +84,13 @@ type semanticBinaryEdgeRecord struct {
 }
 
 type semanticBinaryIndexReader struct {
-	file   *os.File
-	header semanticBinaryIndexHeader
-	nodes  []semanticBinaryNodeRecord
+	fileSHA256      string
+	compactCache    *compactSearchCache
+	compactMetadata []byte
+	file            *os.File
+	header          semanticBinaryIndexHeader
+	nodes           []semanticBinaryNodeRecord
+	compact         *os.File
 }
 
 type semanticBinaryScoredOrdinal struct {
@@ -332,6 +336,7 @@ func (s *CatalogStore) activateSemanticBinaryManifest(ctx context.Context, sourc
 	if err := atomicfile.WriteFile(s.semanticBinaryActiveManifestPath(sourceKey, profile), raw, 0o600); err != nil {
 		return fmt.Errorf("publish semantic binary active manifest: %w", err)
 	}
+	s.requestCompactMigration()
 	if err := s.cleanupSemanticBinaryMembership(ctx, header); err != nil {
 		log.Printf("timich-agent semantic binary membership cleanup failed source_key=%s model=%s generation=%d error=%v", sourceKey, profile.ModelID(), header.AssetGeneration, err)
 	}
@@ -563,10 +568,19 @@ func (s *CatalogStore) semanticBinaryIndexBaseName(sourceKey string, profile sem
 	return hex.EncodeToString(sum[:])
 }
 
+func semanticIndexParentName(name string) string {
+	if prefix, _, partial := strings.Cut(name, ".tidx.sq8."); partial && strings.HasSuffix(name, ".tmp") {
+		return prefix + ".tidx"
+	}
+	return strings.TrimSuffix(name, ".sq8")
+}
+
 func (s *CatalogStore) cleanupSemanticBinaryIndexGenerations(ctx context.Context, sourceKey string, profile semanticEmbeddingProfile, publishedGeneration *int64, keepPublished bool) error {
 	if s == nil || strings.TrimSpace(s.path) == "" || profile == nil {
 		return nil
 	}
+	s.compactPublishMu.Lock()
+	defer s.compactPublishMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -587,7 +601,7 @@ func (s *CatalogStore) cleanupSemanticBinaryIndexGenerations(ctx context.Context
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		name := entry.Name()
+		name := semanticIndexParentName(entry.Name())
 		if entry.IsDir() || name == keepName {
 			continue
 		}
@@ -601,7 +615,7 @@ func (s *CatalogStore) cleanupSemanticBinaryIndexGenerations(ctx context.Context
 				continue
 			}
 		}
-		path := filepath.Join(root, name)
+		path := filepath.Join(root, entry.Name())
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove semantic binary index %s: %w", path, err)
 		}
@@ -851,7 +865,7 @@ func (s *CatalogStore) openSemanticBinaryIndexFile(ctx context.Context, sourceKe
 		return nil, status, err
 	}
 	fileInfo, err := reader.file.Stat()
-	if err != nil || fileInfo.Size() != manifest.FileSize {
+	if err != nil || fileInfo.Size() != manifest.FileSize || !s.semanticBinaryIntegrityMatches(path, fileInfo, manifest.FileSHA256) {
 		_ = reader.Close()
 		return nil, status, errSemanticBinaryIndexUnavailable
 	}
@@ -859,6 +873,9 @@ func (s *CatalogStore) openSemanticBinaryIndexFile(ctx context.Context, sourceKe
 		_ = reader.Close()
 		return nil, status, errSemanticBinaryIndexUnavailable
 	}
+	reader.fileSHA256 = manifest.FileSHA256
+	reader.compact = s.openCompactFile(ctx, path, manifest)
+	reader.compactCache = &s.compactCache
 	if current, statusErr := s.semanticStatusForBinarySearch(ctx, sourceKey, profile); statusErr == nil {
 		current.IndexedVectorCount = manifest.Header.IndexedVectorCount
 		current.IndexedGeneration = manifest.Header.AssetGeneration
@@ -924,6 +941,9 @@ func (s *CatalogStore) openSemanticBinaryIndexFileForGeneration(ctx context.Cont
 func (r *semanticBinaryIndexReader) Close() error {
 	if r == nil || r.file == nil {
 		return nil
+	}
+	if r.compact != nil {
+		defer r.compact.Close()
 	}
 	return r.file.Close()
 }
@@ -1130,6 +1150,15 @@ func (s *semanticBinarySearchSession) advance(ctx context.Context, additionalVis
 }
 
 func (r *semanticBinaryIndexReader) assetForOrdinal(ctx context.Context, ordinal uint32) (semanticAsset, error) {
+	asset, err := r.metadataForOrdinal(ctx, ordinal)
+	if err != nil {
+		return semanticAsset{}, err
+	}
+	asset.Vector, err = r.vectorForOrdinal(ctx, ordinal)
+	return asset, err
+}
+
+func (r *semanticBinaryIndexReader) metadataForOrdinal(ctx context.Context, ordinal uint32) (semanticAsset, error) {
 	if int(ordinal) >= len(r.nodes) {
 		return semanticAsset{}, errSemanticBinaryIndexUnavailable
 	}
@@ -1137,20 +1166,15 @@ func (r *semanticBinaryIndexReader) assetForOrdinal(ctx context.Context, ordinal
 		return semanticAsset{}, err
 	}
 	node := r.nodes[ordinal]
+	if r.compactMetadata != nil {
+		offset := node.StringOffset - r.header.StringOffset
+		return decodeSemanticBinaryMetadata(r.compactMetadata[offset:offset+int64(node.StringLength)], r.header.SourceKey, node)
+	}
 	raw := make([]byte, node.StringLength)
 	if _, err := r.file.ReadAt(raw, node.StringOffset); err != nil {
 		return semanticAsset{}, fmt.Errorf("read semantic binary metadata: %w", err)
 	}
-	asset, err := decodeSemanticBinaryMetadata(raw, r.header.SourceKey, node)
-	if err != nil {
-		return semanticAsset{}, err
-	}
-	vector, err := r.vectorForOrdinal(ctx, ordinal)
-	if err != nil {
-		return semanticAsset{}, err
-	}
-	asset.Vector = vector
-	return asset, nil
+	return decodeSemanticBinaryMetadata(raw, r.header.SourceKey, node)
 }
 
 func (r *semanticBinaryIndexReader) assetIDForOrdinal(ctx context.Context, ordinal uint32) (string, error) {
@@ -1163,6 +1187,15 @@ func (r *semanticBinaryIndexReader) assetIDForOrdinal(ctx context.Context, ordin
 	node := r.nodes[ordinal]
 	if node.StringLength < 16 {
 		return "", errSemanticBinaryIndexUnavailable
+	}
+	if r.compactMetadata != nil {
+		offset := node.StringOffset - r.header.StringOffset
+		raw := r.compactMetadata[offset : offset+int64(node.StringLength)]
+		n := binary.LittleEndian.Uint32(raw)
+		if n == 0 || n > node.StringLength-16 {
+			return "", errSemanticBinaryIndexUnavailable
+		}
+		return string(raw[16 : 16+int(n)]), nil
 	}
 	header := make([]byte, 4)
 	if _, err := r.file.ReadAt(header, node.StringOffset); err != nil {

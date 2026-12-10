@@ -130,6 +130,7 @@ type semanticIndexJob struct {
 
 type semanticIndexTraversalSession struct {
 	reader       *semanticBinaryIndexReader
+	query        []float32
 	traversal    *semanticBinarySearchSession
 	Semantic     CatalogSemanticStatus
 	IndexedCount int
@@ -144,8 +145,15 @@ func (s *semanticIndexTraversalSession) Close() error {
 }
 
 func (s *semanticIndexTraversalSession) Advance(ctx context.Context, additionalVisits int) ([]semanticScoredAsset, error) {
-	if s == nil || s.Exhausted || s.traversal == nil {
+	if s == nil || s.Exhausted || s.reader == nil {
 		return []semanticScoredAsset{}, nil
+	}
+	if s.traversal == nil {
+		fallback, err := s.reader.newSearchSession(ctx, s.query)
+		if err != nil {
+			return nil, err
+		}
+		s.traversal = fallback
 	}
 	scored, exhausted, err := s.traversal.advance(ctx, additionalVisits)
 	if err != nil {
@@ -156,7 +164,7 @@ func (s *semanticIndexTraversalSession) Advance(ctx context.Context, additionalV
 }
 
 func (s *semanticIndexTraversalSession) Done() bool {
-	return s == nil || s.Exhausted || s.traversal == nil
+	return s == nil || s.Exhausted || s.reader == nil
 }
 
 func (s *CatalogStore) SearchSemanticCapabilities(ctx context.Context, sourceKey string, profile semanticEmbeddingProfile) *AssetSearchSemanticCapabilities {
@@ -1930,14 +1938,9 @@ func (s *CatalogStore) openSemanticIndexTraversal(ctx context.Context, sourceKey
 		_ = reader.Close()
 		return &semanticIndexTraversalSession{Semantic: semantic, IndexedCount: indexedCount, Exhausted: true}, true, nil
 	}
-	traversal, err := reader.newSearchSession(ctx, queryVector)
-	if err != nil {
-		_ = reader.Close()
-		return nil, false, err
-	}
 	return &semanticIndexTraversalSession{
 		reader:       reader,
-		traversal:    traversal,
+		query:        queryVector,
 		Semantic:     semantic,
 		IndexedCount: indexedCount,
 		Exhausted:    indexedCount == 0,

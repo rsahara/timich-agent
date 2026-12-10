@@ -36,6 +36,7 @@ func NewMux(runtime *runtimestate.AgentRuntime) http.Handler {
 				"/v1/info",
 				"/v1/assets/search",
 				"/v1/assets/search/capabilities",
+				"/v1/assets/search/prepare",
 				"/v1/assets/{assetID}",
 				"/v1/uploads/me",
 				"/v1/uploads/check",
@@ -254,7 +255,18 @@ func NewMux(runtime *runtimestate.AgentRuntime) http.Handler {
 		if _, ok := authenticateRequest(w, runtime, r); !ok {
 			return
 		}
-		writeJSON(w, http.StatusOK, runtime.SearchCapabilities())
+		writeJSON(w, http.StatusOK, runtime.SearchCapabilities(r.Context()))
+	})
+	mux.HandleFunc("/v1/assets/search/prepare", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, "Use POST to prepare semantic search.")
+			return
+		}
+		if _, ok := authenticateRequest(w, runtime, r); !ok {
+			return
+		}
+		runtime.PrepareSemanticSearch()
+		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("/v1/assets/search", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

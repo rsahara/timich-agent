@@ -86,7 +86,12 @@ func (s *Service) searchImmichPassthroughAssets(
 	}
 
 	total := envelope.Assets.Total
-	if shouldUseTimelineStatisticsTotal(normalized) || shouldUseFilteredTimelineStatisticsTotal(normalized) {
+	if normalized.Request.SkipExactTotal && len(items) == 0 && normalized.Request.Page.Index > 0 && total == 0 {
+		// An empty later page does not establish how many earlier items exist.
+		totalAccuracy = TotalAccuracyLowerBound
+	}
+	if !normalized.Request.SkipExactTotal && normalized.Resolved.CollectionKind == CollectionKindTimeline &&
+		normalized.Resolved.QueryMode == QueryModeNone {
 		if statisticsTotal, err := s.immichPassthroughTimelineAssetTotal(ctx, state, normalized.Request.Collection.Filters); err == nil {
 			total = max(total, statisticsTotal)
 			totalAccuracy = TotalAccuracyExact
@@ -178,26 +183,6 @@ func immichAssetType(value string) string {
 		return "VIDEO"
 	}
 	return "IMAGE"
-}
-
-func shouldUseTimelineStatisticsTotal(normalized normalizedAssetSearch) bool {
-	return normalized.Resolved.CollectionKind == CollectionKindTimeline &&
-		normalized.Resolved.QueryMode == QueryModeNone &&
-		!hasAssetSearchFilters(normalized.Request.Collection.Filters)
-}
-
-func shouldUseFilteredTimelineStatisticsTotal(normalized normalizedAssetSearch) bool {
-	return normalized.Resolved.CollectionKind == CollectionKindTimeline &&
-		normalized.Resolved.QueryMode == QueryModeNone &&
-		hasAssetSearchFilters(normalized.Request.Collection.Filters)
-}
-
-func hasAssetSearchFilters(filters AssetSearchFilters) bool {
-	if len(filters.MediaTypes) > 0 {
-		return true
-	}
-	return filters.CapturedAt != nil &&
-		(filters.CapturedAt.From != nil || filters.CapturedAt.To != nil)
 }
 
 func (s *Service) immichPassthroughTimelineAssetTotal(

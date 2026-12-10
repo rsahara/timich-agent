@@ -126,6 +126,7 @@ type AgentRuntime struct {
 	semanticPackLifecycleMu        sync.Mutex
 	semanticTopologyGeneration     uint64
 	semanticONNXRuntime            *semanticONNXRuntimeManager
+	semanticPreparation            sync.Mutex
 	webrtc                         *webrtcmedia.Manager
 	webrtcDevices                  uploadLockRegistry
 }
@@ -2646,6 +2647,7 @@ func (a *AgentRuntime) SearchAssetsWithContext(ctx context.Context, request cata
 	defer foregroundDone()
 	catalogService, assetIDKey, sourceKey := a.catalogSnapshot()
 	page, err := catalogService.SearchAssetsWithOptionsContext(ctx, request, catalog.AssetSearchOptions{})
+	a.schedulePendingCompactMigration(catalogService)
 	if err != nil {
 		return catalog.AssetSearchPage{}, err
 	}
@@ -2659,16 +2661,42 @@ func (a *AgentRuntime) SearchAssetsForAdminPreview(ctx context.Context, request 
 	catalogService, assetIDKey, sourceKey := a.catalogSnapshot()
 	options.IncludeSemanticScores = true
 	page, err := catalogService.SearchAssetsWithOptionsContext(ctx, request, options)
+	a.schedulePendingCompactMigration(catalogService)
 	if err != nil {
 		return catalog.AssetSearchPage{}, err
 	}
 	return signAssetSearchPage(page, assetIDKey, sourceKey)
 }
 
+// A foreground read can discover a damaged or missing sidecar after an
+// indexed-only Agent's scheduler has drained and exited.
+func (a *AgentRuntime) schedulePendingCompactMigration(service *catalog.Service) {
+	if service.PendingCompactIndexMigration() && a.effectiveHeavyTaskWorkers() > 0 {
+		if !a.startConfiguredBackgroundWorkerScheduler() {
+			a.wakeBackgroundWorkerScheduler()
+		}
+	}
+}
+
 // SearchCapabilities returns the search features supported by the active datasource.
-func (a *AgentRuntime) SearchCapabilities() catalog.AssetSearchCapabilities {
-	catalogService := a.catalogService()
-	return catalogService.SearchCapabilities()
+func (a *AgentRuntime) SearchCapabilities(ctx context.Context) catalog.AssetSearchCapabilities {
+	return a.catalogService().SearchCapabilities(ctx)
+}
+
+// PrepareSemanticSearch coalesces search-screen opens across clients and
+// releases the relay worker immediately. Shutdown cancels the shared work.
+func (a *AgentRuntime) PrepareSemanticSearch() {
+	if !a.semanticPreparation.TryLock() {
+		return
+	}
+	if !a.background.Go(func(parent context.Context) {
+		defer a.semanticPreparation.Unlock()
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		defer cancel()
+		a.catalogService().PrepareSemanticSearch(ctx, a.semanticONNXRuntime.prepareText)
+	}) {
+		a.semanticPreparation.Unlock()
+	}
 }
 
 // SemanticModelRegistryStatus returns the semantic embedding profiles available locally.
