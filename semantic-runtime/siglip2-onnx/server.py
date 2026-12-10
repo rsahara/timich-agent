@@ -149,7 +149,7 @@ class IdleModelSession:
         if not self.lock.acquire(blocking=False):
             return
         try:
-            if self.active == 0 and now - self.last_use >= self.idle_seconds:
+            if self.active == 0 and now >= self.last_use + self.idle_seconds:
                 self.session = None
         finally:
             self.lock.release()
